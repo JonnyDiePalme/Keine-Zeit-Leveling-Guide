@@ -13,6 +13,7 @@ local BOOK_TIERS = {
 }
 
 local function LogCount()
+  if ns.QLogNum then local _, n = ns.QLogNum(); return n end   -- 1.5.00031 (A250): Forever hat nur C_QuestLog
   if not GetNumQuestLogEntries then return 0 end
   local _, n = GetNumQuestLogEntries()
   return type(n) == "number" and n or 0
@@ -225,7 +226,9 @@ end
 function ns.HintListShown()
   local out = {}
   for _, h in ipairs(ns.HintList and ns.HintList() or {}) do
-    if not ns.HintSeenHide(h) then out[#out + 1] = h end
+    -- 1.5.00122 (A553 1, S Test 16:51 bis 17:02: "Max Level: alle offenen Quests nachholen?" nach x und Reload wieder oben im
+    -- Mini Fenster, ca 10 mal): die gemerkte Ruhe der Karten (Notice.lua, pro Charakter, ueber Reload) gilt auch hier
+    if not ns.HintSeenHide(h) and not (ns.NoteHiddenE and ns.NoteHiddenE(h)) then out[#out + 1] = h end
   end
   return out
 end
@@ -266,6 +269,8 @@ function ns.HintDismiss(h)
   elseif h.kind == "hearth" then db.svcSnooze.hearthSave = time() + 900
   elseif h.kind == "dq" then db.svcSnooze.dq = time() + 3600
   elseif h.kind == "bag" then db.svcSnooze.bag = time() + 3600
+  -- 1.5.00122 (A553 1): Karten mit Tages Ruhe (rest60, raidblock) auch beim x im Mini Fenster bis Mitternacht weg, ueber Reload
+  elseif ns.NOTE and ns.NOTE.TAG and ns.NOTE.TAG[tostring(h.kind)] and ns.NoteHide then ns.NoteHide(h, "x")
   elseif ns.DismissSvcHint then ns.DismissSvcHint(h) end
 end
 

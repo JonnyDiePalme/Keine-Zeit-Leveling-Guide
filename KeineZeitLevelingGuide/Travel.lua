@@ -15,11 +15,19 @@ local LINKS = {
   { id = 2,  kind = TR"Zeppelin", a = { 1411, 0.506, 0.126, "Orgrimmar" }, b = { 1434, 0.316, 0.291, TR"Grom'gol" }, pa = 1, pb = 2, rtt = 303.5, faction = "Horde" },
   { id = 3,  kind = TR"Zeppelin", a = { 1420, 0.619, 0.592, TR"Unterstadt" }, b = { 1434, 0.316, 0.291, TR"Grom'gol" }, pa = 1, pb = 2, rtt = 335.3, faction = "Horde" },
   { id = 4,  kind = TR"Schiff",   a = { 1413, 0.637, 0.386, ns.EN and "Ratchet" or "Ratschet" }, b = { 1434, 0.259, 0.731, TR"Beutebucht" }, pa = 1, pb = 2, rtt = 350.8 },
-  { id = 14, kind = TR"Schiff",   a = { 2548, nil, nil, TR"Powderfuse Port" }, b = { 1446, nil, nil, TR"Steamwheedle Port" }, pa = 1, pb = 2, rtt = 271.4 },
+  -- 1.5.00102 (A504 1 und 3, S Log 02.12. 20:00): Steg Positionen fehlten (keine Steg Punkte in Ka Punkte.lua fuer 1446 und 2548,
+  -- nichts gelernt), darum war die Linie fuer Navi und Abfahrt Anzeige unsichtbar. Werte aus der Fahrt im Log (Abfahrt Tanaris,
+  -- erster Ort nach dem Laden in den Flusslanden)
+  { id = 14, kind = TR"Schiff",   a = { 2548, 0.828, 0.521, TR"Powderfuse Port" }, b = { 1446, 0.685, 0.231, TR"Steamwheedle Port" }, pa = 1, pb = 2, rtt = 271.4 },
   -- Zephras Isle (Forever, Skyborne): Himmelsschiff laut Questtext der letzten Startquest. Steg Positionen unbekannt,
   -- 5. und 6. Feld = Schaetzung (Questgeber auf Zephras, Abgabe NPC am Ziel), bis der Steg gelernt ist
   { id = 12, kind = TR"Himmelsschiff", a = { 2521, nil, nil, "Zephras", 0.5915, 0.7973 }, b = { 1412, nil, nil, "Mulgore", 0.334, 0.225 }, pa = 1, pb = 2, rtt = 347, faction = "Horde" },
-  { id = "zephA", kind = TR"Himmelsschiff", a = { 2521, nil, nil, "Zephras", 0.6659, 0.7991 }, b = { 1416, nil, nil, "Dalaran", 0.1224, 0.5654 }, pa = 1, pb = 2, rtt = 347, faction = "Alliance" },
+  -- 1.5.00030 (A231): Nauticus Linie 13 (High Order Dock, Zephras Isle zu Dalaran City), Umlauf 353 s laut Nauticus Messung
+  -- (Zephras nach Dalaran 186 s, zurueck 167 s, gemessen, geprueft). Vorher eigene id "zephA" ohne Nauticus Takt
+  { id = 13, kind = TR"Himmelsschiff", a = { 2521, nil, nil, "Zephras", 0.6659, 0.7991 }, b = { 1416, nil, nil, "Dalaran", 0.1224, 0.5654 }, pa = 1, pb = 2, rtt = 353, faction = "Alliance" },
+  -- 1.5.00041r (A383, S 21:10): Allianz Portal in Dalaran (Violette Zitadelle nahe Dock) nach Sturmwind (Magierturm). Nur Hinweg
+  -- (das Portal Sturmwind nach Dalaran fehlt auf Live), darum oneway. Koordinaten ungefaehr, kein Takt (rtt 0), Ride = Laden
+  { id = "dalsw", kind = TR"Portal", a = { 1416, 0.125, 0.518, "Dalaran" }, b = { 1453, 0.396, 0.796, TR"Sturmwind" }, rtt = 0, ride = 5, oneway = true, faction = "Alliance" },
   -- Allianz (Forever: das Menethil Schiff faehrt ueber Suederstade nach Auberdine)
   { id = 5,  kind = TR"Schiff", a = { 1437, 0.046, 0.571, "Menethil" }, b = { 1439, 0.324, 0.438, "Auberdine" }, pa = 1, pb = 3, rtt = 486.2, faction = "Alliance" },
   { id = 5,  kind = TR"Schiff", a = { 1437, 0.046, 0.571, "Menethil" }, b = { 1424, nil, nil, TR"Süderstade" }, pa = 1, pb = 2, rtt = 486.2, faction = "Alliance" },
@@ -35,7 +43,12 @@ local LINKS = {
 ns.travelLinks = LINKS
 for i, l in ipairs(LINKS) do l.idx = i end
 local function MyFaction() return UnitFactionGroup and UnitFactionGroup("player") or "Horde" end
-local function Usable(l) return not l.faction or l.faction == MyFaction() end
+-- 1.5.00105 (A504 2, S Ja 03.12.): nach Ja im Popup Gegenfraktion (Navi.lua) darf das Navi bis zum naechsten Wegpunkt auch
+-- Schiffe und Zeppeline der anderen Fraktion nehmen (keine Tiefenbahn, keine Portale). Ohne Ja genau wie vorher
+local function Usable(l)
+  if not l.faction or l.faction == MyFaction() then return true end
+  return ns.navGegen and not l.tram and not l.oneway and true or false
+end
 
 ------------------------------------------------------------
 -- Positionen
@@ -219,12 +232,15 @@ end
 ------------------------------------------------------------
 local FLY_SPEED, FLY_OVER = 32, 25 -- Yards pro Sekunde, Sekunden fuer Reden, Starten, Landen
 local FLY = { id = "fly", kind = TR"Flug" }
-local fpList, fpRev, fpAt = nil, -1, 0
+local fpList, fpRev, fpAt, fpReady = nil, -1, 0, nil
 local function FlightPoints()
   -- 1.4zzd (P206 fp): Rev mit der Szenario Liste (ns.KnownFPRev)
   local rev = ns.KnownFPRev and ns.KnownFPRev() or (ns.db and ns.db.knownFPRev or 0)
-  if fpList and fpRev == rev and GetTime() - fpAt < 60 then return fpList end
-  fpList, fpRev, fpAt = {}, rev, GetTime()
+  -- 1.5.00001 (Pr BER 20:25, M64 Rest: nach dem Login 1 bis 2 Min "0 Flugpunkte im Plan"): die Liste war leer, solange der
+  -- Dienste Index noch rechnet, und blieb so 60 s gemerkt. Jetzt gilt die gemerkte Liste nur mit demselben Index Stand
+  local ready = ns.svcReady and true or false
+  if fpList and fpRev == rev and fpReady == ready and GetTime() - fpAt < 60 then return fpList end
+  fpList, fpRev, fpAt, fpReady = {}, rev, GetTime(), ready
   for _, f in ipairs(ns.KnownFlightMasters and ns.KnownFlightMasters() or {}) do
     local c, wx, wy = World(f.map, f.x, f.y)
     if c then table.insert(fpList, { map = f.map, x = f.x, y = f.y, cont = c, wx = wx, wy = wy, name = f.name, id = f.id }) end
@@ -338,7 +354,7 @@ function ns.TravelBest(a, b, speed)
     local ea, eb
     if Usable(l) then ea, eb = Endpoint(l.a, l.b[1]), Endpoint(l.b, l.a[1]) end
     if ea and eb then
-      for s = 1, 2 do
+      for s = 1, (l.oneway and 1 or 2) do
         local from, to, side = ea, eb, "a"
         if s == 2 then from, to, side = eb, ea, "b" end
         if from.cont == a.cont and to.cont == b.cont then
@@ -369,7 +385,7 @@ function ns.TravelReach(fromCont)
       if Usable(l) then ea, eb = Endpoint(l.a, l.b[1]), Endpoint(l.b, l.a[1]) end
       if ea and eb then
         if out[ea.cont] and not out[eb.cont] then out[eb.cont] = true; changed = true end
-        if out[eb.cont] and not out[ea.cont] then out[ea.cont] = true; changed = true end
+        if not l.oneway and out[eb.cont] and not out[ea.cont] then out[ea.cont] = true; changed = true end
       end
     end
   end
@@ -565,6 +581,97 @@ function ns.HearthLeft()
   end
   return math.max(0, left)
 end
+
+------------------------------------------------------------
+-- 1.5.00030 (A221 c und A230, S 08:17): Fahrten erkennen, auch ohne Ladebildschirm (Himmelsschiffe, Fahrten auf einem
+-- Kontinent). Merkmal: die Position aendert sich deutlich, das eigene Tempo ist 0 und du bist nicht auf einem Flug.
+-- Nur Log Zeilen, das Navi lernt daraus nichts (Verbindungen tragen K und Bau nach Pruefung fest ein):
+--   TRANSPORT "Abfahrt gesehen": bei einer bekannten Linie mit der Nauticus Vorhersage (wie weit lag sie daneben)
+--   REISE_NEU: jede Fahrt mit Ort A (letzter Stillstand), Ort B (erster Stillstand danach), Dauer und Linie oder unbekannt
+------------------------------------------------------------
+local FAHRT = { MIN_YD = 8, TICKS = 2, HALT_S = 3, DOCK_YD = 90 }
+ns.FAHRT = FAHRT
+local fz = { still = 0, roll = 0, eigen = 0 }   -- Zustand: letzter Ort, Stillstand s, letzter eigener Ort (fuss), Fahrt
+local function NaechsteLinie(map, x, y)
+  if not (ns.WorldDist and map and x) then return end
+  local best, bd, bs
+  for _, l in ipairs(LINKS) do
+    if not l.tram then
+      for _, sd in ipairs({ "a", "b" }) do
+        local ep = Endpoint(sd == "a" and l.a or l.b, (sd == "a" and l.b or l.a)[1])
+        if ep and ep.x then
+          local d = ns.WorldDist({ map, x, y }, { ep.map, ep.x, ep.y })
+          if d and d < FAHRT.DOCK_YD and (not bd or d < bd) then best, bd, bs = l, d, sd end
+        end
+      end
+    end
+  end
+  return best, bs, bd
+end
+local function Fz(n) return n and ("%.3f"):format(n) or "?" end
+ns.Ticker(1, function()
+  if not (ns.db and ns.TestLog and ns.WorldDist) then return end
+  local map = ns.PlayerMap and ns.PlayerMap()
+  local pos = map and C_Map.GetPlayerMapPosition(map, "player")
+  if not pos then return end
+  local x, y = pos:GetXY()
+  local P = ns.Plain or function(v) return v end
+  -- 1.5.00031 (A250): im Kampf ist das Tempo geheim (ns.Api gibt nil). Dann weiss man nicht, ob du selbst laeufst: Takt auslassen,
+  -- sonst sah ein Lauf im Kampf wie eine Fahrt aus
+  local spd = ns.Api.GetUnitSpeed and tonumber(P(ns.Api.GetUnitSpeed("player")))
+  if spd == nil then fz.p = nil; fz.roll = 0; fz.eigen = 0; return end
+  local taxi = UnitOnTaxi and ns.Api.U(UnitOnTaxi, "player")
+  local now = GetTime()
+  local d = fz.p and ns.WorldDist({ fz.p[1], fz.p[2], fz.p[3] }, { map, x, y })
+  fz.p = { map, x, y }
+  if d and d < 1 then fz.still = fz.still + 1 else fz.still = 0 end
+  -- eigene Bewegung: steht oder die Strecke passt zum eigenen Tempo (zu Fuss, beritten). Das ist der letzte Ort vor einer Fahrt
+  local selbst = d and (d < 1 or ((spd or 0) > 0 and d <= (spd or 0) * 1.3 + 1))
+  if selbst then fz.eigen = fz.eigen + 1 else fz.eigen = 0 end
+  if selbst and not fz.fahrt then fz.fuss = { map, x, y, now } end
+  if taxi then fz.roll = 0; return end
+  -- faehrt: weit bewegt ohne eigenes Tempo (zwei Takte hintereinander, damit Rueckstoss oder Teleport nicht zaehlen)
+  if d and d >= FAHRT.MIN_YD and d < 400 and (spd or 0) == 0 then fz.roll = fz.roll + 1 else fz.roll = 0 end
+  if fz.roll >= FAHRT.TICKS and not fz.fahrt and fz.fuss then
+    local a = fz.fuss
+    local l, sd = NaechsteLinie(a[1], a[2], a[3])
+    fz.fahrt = { a = a, t0 = now - FAHRT.TICKS, l = l, sd = sd }
+    if l then
+      -- 1.5.00104 (A504 4, S Log 02.12.): vorher kam der Vergleich aus ns.lastNautRaw, das oft von einer anderen Linie war (Vorschau),
+      -- 5 von 6 Abfahrten ohne Vergleich, und einmal schon nach der Abfahrt gelesen (genau ein Umlauf daneben). Jetzt: Nauticus fuer
+      -- genau diese Linie und Seite jetzt fragen und die Abfahrt davor ausrechnen (Abfahrt = jetzt + warten, minus ein Umlauf, wenn
+      -- die naechste schon mehr als einen halben Umlauf weg ist). Abweichung = gerechnete Abfahrt minus gesehene Abfahrt
+      local raw = ns.lastNautRaw
+      local w, _, rtt = NautTimes(l, sd)
+      local jetzt = GetTime()
+      local erw
+      if w and rtt and rtt > 0 then
+        erw = jetzt + w
+        if w > rtt / 2 then erw = erw - rtt end
+      end
+      raw = (erw and ns.lastNautRaw) or nil
+      ns.TestLog("TRANSPORT", ("Abfahrt gesehen: %s %s Seite %s, %s | Nauticus: naechste in %s s, also Abfahrt um %s, Abweichung %s s (plus = Nauticus spaeter als gesehen) | off %s, Umlauf %s"):format(
+        tostring(l.kind), tostring(l.id), tostring(sd), tostring((sd == "a" and l.a or l.b)[4]),
+        w and ("%.1f"):format(w) or "-", erw and ("%.0f"):format(erw) or "-", erw and ("%.0f"):format(erw - fz.fahrt.t0) or "- (Nauticus kennt den Takt nicht)",
+        raw and tostring(raw.off) or "-", rtt and ("%.1f"):format(rtt) or "-"))
+    end
+  end
+  -- angekommen: HALT_S Takte hintereinander nur eigene Bewegung (stehen oder laufen, das Tempo erklaert die Strecke).
+  -- Laufen auf dem Deck zaehlt nicht, dort ist die Strecke groesser als das eigene Tempo
+  local f = fz.fahrt
+  if f and fz.eigen >= FAHRT.HALT_S and now - f.t0 > 10 then
+    fz.fahrt = nil
+    local a = f.a
+    local da = ns.WorldDist({ a[1], a[2], a[3] }, { map, x, y })
+    local lb, sb = NaechsteLinie(map, x, y)
+    ns.TestLog("REISE_NEU", ("Fahrt von %s %s,%s nach %s %s,%s, %d s, Luftlinie %s yd, Linie %s | Start Steg %s, Ziel Steg %s"):format(
+      tostring(a[1]), Fz(a[2]), Fz(a[3]), tostring(map), Fz(x), Fz(y), math.floor(now - f.t0),
+      (da and da < 1e6) and tostring(math.floor(da)) or "anderer Kontinent", f.l and (tostring(f.l.kind) .. " " .. tostring(f.l.id)) or "unbekannt",
+      f.l and tostring(f.sd) or "-", lb and (tostring(lb.id) .. " " .. sb) or "-"))
+    fz.fuss = { map, x, y, now }
+  end
+end)
+-- Ladebildschirm mitten in der Fahrt: Ort springt, die Fahrt laeuft weiter (Kontinent Wechsel hat eigene Zeile REISE)
 
 -- 17.4 fuer das Navi (Navi.lua): dieselben Bausteine wie die Planung
 ns.TravelNautTimes, ns.TravelRide, ns.TravelRtt, ns.TravelUsable, ns.TravelFlightPoints = NautTimes, Ride, Rtt, Usable, FlightPoints

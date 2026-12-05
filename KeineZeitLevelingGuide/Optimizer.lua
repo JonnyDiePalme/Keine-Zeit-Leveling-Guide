@@ -1,5 +1,64 @@
 local ADDON, ns = ...
 local TR = ns.TR
+-- 1.5.00034 (A301 1, S Ja 16:21): feste Reihenfolge (aus Exp 31059) ab jetzt Standard. Aus nur mit ns.FESTE_REIHENFOLGE = false
+if ns.FESTE_REIHENFOLGE == nil then ns.FESTE_REIHENFOLGE = true end
+-- 1.5.31058 (in 31059 weiter) Experiment (A282 B Tor, S 03:24 Ja): feste Reihenfolge in allen pairs Schleifen dieser Datei. Die Reihenfolge von pairs
+-- haengt sonst an Speicher Adressen (Tabellen als Schluessel) und kann je Programm Start anders sein: gleicher Seed, andere Route
+-- (gg_r1 gegen gg_r1b Seed 819231). Mit ns.FESTE_REIHENFOLGE (Exp.lua) laufen alle pairs nach Schluessel sortiert: Zahlen, dann Text,
+-- dann Tabellen nach id, kind, obj, Lage, Name. Ohne Schalter wie bisher (next). Eingebaut ueber die Umgebung der Datei (setfenv),
+-- alle anderen Namen gehen weiter an _G
+-- 1.5.00037 (A314 1, S Ja 00:43): feste Reihenfolge OHNE setfenv. Bis 00036 lief die Datei mit eigener Umgebung (setfenv), das
+-- brach C Funktionen, die ihr Rueckgabe Objekt aus der Umgebung des Aufrufers bauen (Vector2DMixin Fehler, A312). Jetzt ist die
+-- sortierte Schleife ns.P (gleicher Code wie vorher), und jede pairs Schleife dieser Datei ruft ns.P. Ergebnis wie 00034/00036,
+-- die Umgebung bleibt _G. Spaeter (A314 1) nur noch dort ns.P, wo die Reihenfolge das Ergebnis aendert
+ns.P = ns.P or (function()
+local _pairs0 = pairs
+local function _KeyTxt(k)
+  local tk = type(k)
+  if tk == "number" then return 1, k end
+  if tk == "string" then return 2, k end
+  if tk == "boolean" then return 3, k and "1" or "0" end
+  if tk == "table" then
+    local id = rawget(k, "id") or rawget(k, "qid")
+    if type(id) ~= "number" then id = -1 end
+    local function N(v) return type(v) == "number" and v or 0 end
+    local function S(v) return (type(v) == "string" or type(v) == "number") and tostring(v) or "" end
+    local q = rawget(k, "q")
+    local qid = type(q) == "table" and N(rawget(q, "id")) or 0
+    return 4, ("%014.3f|%s|%014.3f|%s|%s|%014.4f|%014.4f|%s|%014.5f|%014.5f|%s"):format(id, S(rawget(k, "kind")), qid, S(rawget(k, "obj")),
+      S(rawget(k, "cont")), N(rawget(k, "wx")), N(rawget(k, "wy")), S(rawget(k, "map")), N(rawget(k, "x")), N(rawget(k, "y")), S(rawget(k, "name")))
+  end
+  return 5, tostring(k)
+end
+return function(t)
+  if not ns.FESTE_REIHENFOLGE or type(t) ~= "table" then return _pairs0(t) end
+  local ks, rk, sk = {}, {}, {}
+  for k in next, t do
+    ks[#ks + 1] = k
+    local r, v = _KeyTxt(k)
+    rk[k], sk[k] = r, v
+  end
+  if #ks > 1 then
+    table.sort(ks, function(x, y)
+      local rx, ry = rk[x], rk[y]
+      if rx ~= ry then return rx < ry end
+      local vx, vy = sk[x], sk[y]
+      if vx ~= vy then return vx < vy end
+      return tostring(x) < tostring(y)
+    end)
+  end
+  local i = 0
+  return function()
+    while true do
+      i = i + 1
+      local k = ks[i]
+      if k == nil then return nil end
+      local v = t[k]
+      if v ~= nil then return k, v end
+    end
+  end, t, nil
+end
+end)()   -- kein neues local: die Datei hat schon 200 (Lua Grenze)
 -- Level: das echte (oder das Test Level). Beim Vorausrechnen des Fahrplans nimmt die Planung ns.simLevel.
 local function UnitLevel(u)
   if ns.UnitLevel then return ns.UnitLevel(u) end
@@ -26,9 +85,16 @@ local coActive, coFrame = false, 0
 -- es von selbst weniger (bis 3 ms) und bleibt fuer das naechste Mal gemerkt.
 local coBudget = 12
 function ns.CalcMs()
+  -- 1.5.00021 (A132 2: Test Teil szenarien 352 s von 568 s): waehrend Test Szenarien mehr Zeit je Bild (ns.testCalcMs)
+  if ns.testCalcMs then return math.max(3, ns.testCalcMs) end
   local db = ns.db
   local base = (db and db.slowPC) and 5 or 12
   local m = math.min(base, coBudget, (db and db.calcMs) or 99)
+  -- 1.5.00027 (A190 B, S Ja 22.11. 13:16): rechnet eine Rechnung schon ueber 120 s (Plan 913 s auf L59), 1.6 mal so viel je Bild,
+  -- hoechstens 20 ms, nicht im Kampf
+  if ns.calcT0 and ns.OptBusy and ns.OptBusy() and GetTime and GetTime() - ns.calcT0 > 120 and not (InCombatLockdown and InCombatLockdown()) then
+    m = math.min(20, math.floor(m * 1.6 + 0.5))
+  end
   return math.max(3, m)
 end
 local function Tick()
@@ -58,11 +124,20 @@ local function Q(id, k)
   -- 19.33 (Daten Korrektur vorquest_fehlt): zusaetzliche Vorquests, ODER mit denen von Questie
   if k == "preQuestSingle" and ns.DKPreSingle then return ns.DKPreSingle(id, v) end
   if k == "preQuestGroup" and ns.DKPreGroup then return ns.DKPreGroup(id, v) end -- 19.34 (vorquest_1934): negative Id
+  if k == "requiredClasses" and ns.DKClasses then return ns.DKClasses(id, v) end -- 1.5.00011 (ATT)
+  if k == "exclusiveTo" and ns.DKExcl then return ns.DKExcl(id, v) end -- 1.5.00011 (ATT altQuests, Breadcrumb)
   return v
 end
 -- 1.5a (Q1): Quest Level wie Questie (pcall), das Mindest Level aber hoechstens so tief wie in der Daten Korrektur (min_level)
+-- 1.5.00014 (A108 4): QuestieDB 1.1.3 hat 295 Quests ohne requiredLevel (291 davon Forever, zb 96063). Ohne Wert fiel die
+-- Quest beim Level Filter immer raus (rl nil). Dann gilt Questlevel minus ns.RL_FALLBACK_N (Standard 4, mindestens 1).
+-- Schalter ns.RL_FALLBACK = false = alt
 function ns.OptQLvl(id)
   local ok, ql, rl = pcall(QLib.GetEffectiveQuestLevel, id)
+  if ok and ns.RL_FALLBACK ~= false then
+    ql, rl = tonumber(ql), tonumber(rl)
+    if ql and ql > 0 and (not rl or rl <= 0) then rl = math.max(1, ql - (tonumber(ns.RL_FALLBACK_N) or 4)) end
+  end
   if ok and ns.DKMinLevel then
     local m = ns.DKMinLevel(id)
     if m and (tonumber(rl) or 0) < m then rl = m end
@@ -148,7 +223,7 @@ local function AreaGrid(ui)
   local mg = KA and KA.MobGrid and KA.MobGrid(ui, fac)
   if mg then
     g = { s = {}, n = {}, mx = {} }
-    for k, n in pairs(mg.n) do
+    for k, n in ns.P(mg.n) do
       local nn, lv = n - (mg.e[k] or 0), mg.lv[k] or 0
       local key = math.floor((k % 100) / 2) * 1000 + math.floor(math.floor(k / 100) / 2)
       if nn > 0 and lv > 1 then
@@ -173,7 +248,7 @@ local function AreaGrid(ui)
       local mn = tonumber(N(id, "minLevel")) or mx
       local lv = (math.min(mn, mx) + mx) / 2
       local sp = N(id, "spawns")
-      for area, coords in pairs(type(sp) == "table" and sp or {}) do
+      for area, coords in ns.P(type(sp) == "table" and sp or {}) do
         if Ui(area) == ui and type(coords) == "table" then
           for k, c in ipairs(coords) do
             if k > 80 then break end
@@ -244,7 +319,7 @@ ns.OptReachable = Reachable
 local function Spawns(sp, allowed, out, maxPer)
   out = out or {}
   local n0 = #out
-  for area, coords in pairs(type(sp) == "table" and sp or {}) do
+  for area, coords in ns.P(type(sp) == "table" and sp or {}) do
     local ui = Ui(area)
     if ui and type(coords) == "table" then
       local target = ui
@@ -315,7 +390,7 @@ local function Densest(list, need)
   local best, bs, bc
   local raw, rs
   local cap = need + 2
-  for _, l in pairs(byMap) do
+  for _, l in ns.P(byMap) do
     local n = math.min(#l, 60)
     for i = 1, n do
       Tick()
@@ -439,6 +514,468 @@ end
 local ACC_SEC, TURN_SEC = 8, 8
 -- 1.1: alle neuen Konstanten und Hilfen in einer Tabelle (Optimizer.lua ist nahe an 200 lokalen Namen)
 local V11 = {}
+-- 1.5.00089 (A471 1, R Review Startrouten 6.1): Folge Modus. ns.FOLGE = Liste von Quest Ereignissen in fester Reihenfolge
+-- ("an 4641", "ab 788", ...), zb aus dem besten Sim Lauf oder einer gespeicherten Startroute. Ist sie gesetzt, rechnet der
+-- Optimizer nur noch mit diesen Quests (alle genommen, kein Grenzwert), legt Annehmen und Abgeben genau in diese Reihenfolge
+-- und die Ziele einer Quest direkt vor ihre Abgabe. Wege und Stopps rechnet er wie sonst. Sind alle Ereignisse erledigt,
+-- schaltet sich der Modus von selbst ab (ns.FOLGE = nil) und der normale Plan rechnet weiter. Ohne ns.FOLGE alles wie 00088.
+V11.FolgeQids = function(complete, inLog)
+  local F = ns.FOLGE
+  if type(F) ~= "table" or #F == 0 then return nil end
+  -- 1.5.00090 (Glueck Test 00089: Folge blieb nach dem Gastwirt an, weil einzelne Ereignisse nie gingen, dann nur noch Grinden):
+  -- Ende der festen Route = Gastwirt am Hub (ns.FOLGE_ENDE = {uiMap, x, y, r}) oder Level ns.FOLGE_BIS
+  local E = ns.FOLGE_ENDE
+  local fertig = false
+  if type(E) == "table" and E[1] and C_Map and C_Map.GetBestMapForUnit then
+    local m = C_Map.GetBestMapForUnit("player")
+    local pos = m == E[1] and C_Map.GetPlayerMapPosition and C_Map.GetPlayerMapPosition(m, "player")
+    if pos then
+      local px, py = pos.x or (pos.GetXY and select(1, pos:GetXY())), pos.y or (pos.GetXY and select(2, pos:GetXY()))
+      if px and py and ((px - E[2]) ^ 2 + (py - E[3]) ^ 2) ^ 0.5 <= (E[4] or 0.015) then fertig = true end
+    end
+  end
+  if ns.FOLGE_BIS and UnitLevel and (UnitLevel("player") or 0) >= ns.FOLGE_BIS then fertig = true end
+  if fertig then
+    ns.FOLGE = nil
+    if ns.TestLog then ns.TestLog("FOLGE", "Ende der festen Route erreicht (Gastwirt oder Level), normaler Plan ab jetzt") end
+    return nil
+  end
+  local want, offen = {}, 0
+  for _, e in ipairs(F) do
+    local w, id = tostring(e):match("^(%a+) (%d+)")
+    id = tonumber(id)
+    if id and not (complete and complete[id]) then
+      if not (w == "an" and inLog and inLog[id]) then offen = offen + 1 end
+      want[id] = true
+    end
+  end
+  if offen == 0 then
+    ns.FOLGE = nil
+    if ns.TestLog then ns.TestLog("FOLGE", "alle Ereignisse der festen Reihenfolge erledigt, normaler Plan ab jetzt") end
+    return nil
+  end
+  return want
+end
+V11.FolgeOrdnen = function(route, GQ)
+  local F = ns.FOLGE
+  if type(F) ~= "table" or #F == 0 or type(route) ~= "table" then return route end
+  local rang = {}
+  for i, e in ipairs(F) do
+    local w, id = tostring(e):match("^(%a+) (%d+)")
+    id = tonumber(id)
+    if id then rang[(w == "ab" and "T" or "A") .. id] = rang[(w == "ab" and "T" or "A") .. id] or i end
+  end
+  local R, letzt = {}, 0
+  for p, n in ipairs(route) do
+    local qid = n.q and n.q ~= GQ and n.q.id
+    local r
+    if qid and n.kind == "A" then r = rang["A" .. qid]
+    elseif qid and n.kind == "T" then r = rang["T" .. qid]
+    elseif qid and n.kind == "O" then r = rang["T" .. qid] and (rang["T" .. qid] - 0.5) or (rang["A" .. qid] and rang["A" .. qid] + 0.5) end
+    if r then letzt = r else r = letzt + 0.25 end
+    R[#R + 1] = { n = n, r = r, p = p }
+  end
+  table.sort(R, function(a, b) if a.r ~= b.r then return a.r < b.r end return a.p < b.p end)
+  local out, nF = {}, 0
+  for i, e in ipairs(R) do
+    out[i] = e.n
+    if e.n.q and e.n.q ~= GQ and e.n.q.id and (rang["A" .. e.n.q.id] or rang["T" .. e.n.q.id]) and (e.n.kind == "A" or e.n.kind == "T") then nF = nF + 1 end
+  end
+  if ns.TestLog then ns.TestLog("FOLGE", ("Route nach fester Reihenfolge gelegt: %d Knoten, %d davon aus der Liste, %d Ereignisse in der Liste"):format(#out, nF, #F)) end
+  -- 1.5.00091 (Glueck Test 3): das Abschalten bei 0 Listen Knoten ist raus. Es traf schon bei L1 eine Neben Rechnung (spaeterer
+  -- Abschnitt ohne Listen Quest), damit war Folge sofort aus. Ende jetzt nur noch am Gastwirt (ns.FOLGE_ENDE) oder Level (ns.FOLGE_BIS)
+  return out
+end
+-- 1.5.00093 (A483 Abspiel Modus): ns.ABSPIEL = feste Schritt Liste (volle Fahrplan Schritte aus einem Rekorder Lauf, Sim
+-- SCEN.abspiel). Jede fertige Leveling Rechnung bekommt statt ihrer eigenen Schritte die noch offenen Schritte der Liste (ab dem
+-- ersten nicht erledigten). So arbeitet das Addon die Original Route ab, ein Neu Rechnen setzt einfach an der Liste wieder auf.
+-- Ende am Gastwirt (ns.FOLGE_ENDE) oder wenn die Liste durch ist, dann normaler Plan. Ohne ns.ABSPIEL alles wie 00092.
+V11.ABSPIEL_VOR = 1.5      -- 1.5.00095 (A487 2): so viele Level vor der Route: feste Liste aus
+V11.ABSPIEL_HINTER = 2.0   -- so viele Level hinter der Route: feste Liste aus
+V11.AbspielKopie = function(v, d)
+  if type(v) ~= "table" or (d or 0) > 8 then return v end
+  local c = {}
+  for k, w in pairs(v) do c[k] = V11.AbspielKopie(w, (d or 0) + 1) end
+  return c
+end
+-- 1.5.00096 (A489 Fix 2): jeder Ausgang ohne Fahrplan und jeder Fehler ins Test Log (Sim: in 6 von 24 Stoerungs Laeufen
+-- war die Liste still weg). Gleiche Meldung nur einmal hintereinander, sonst schreibt Sync sie bei jedem Takt
+V11.AbspielLog = function(key, text)
+  if not ns.TestLog or V11.abspielLetzte == key .. text then return end
+  V11.abspielLetzte = key .. text
+  ns.TestLog("ABSPIEL", text)
+end
+V11.AbspielVersuch = function(opt, wo)
+  local ok, err = pcall(V11.AbspielSetzen, opt)
+  if ok then V11.abspielLetzte = nil else V11.AbspielLog("fehler", ("Fehler (%s): %s"):format(wo, tostring(err))) end
+end
+-- 1.5.00096 (A488, W060 3): Ruhestein oder Astraler Rueckruf noch auf Abklingzeit, Rest in Sekunden (0 = bereit).
+-- Ueber 60 s faellt der Schritt in Sync weg (wie bisher), darunter wartet er: Knopf erst scharf, wenn bereit
+V11.HearthWait = function(a)
+  local left = 0
+  if a and a.recall then
+    if ns.Api and ns.Api.GetSpellCooldown and GetTime then
+      local st, dur = ns.Api.GetSpellCooldown(556)
+      if st and st > 0 and dur and dur > 1.5 then left = math.max(0, st + dur - GetTime()) end
+    end
+  else
+    left = ns.HearthLeft and ns.HearthLeft() or 0
+  end
+  return left > 1.5 and left or 0
+end
+V11.AbspielSetzen = function(opt)
+  local A = ns.ABSPIEL
+  if type(A) ~= "table" or #A == 0 or type(opt) ~= "table" then
+    V11.AbspielLog("leer", "feste Liste leer oder kein Fahrplan, nichts gesetzt")   -- 1.5.00096 (A489)
+    return
+  end
+  local E = ns.FOLGE_ENDE
+  -- 1.5.00108 (A523 2, Review 2.6): Ende am Gastwirt nur noch, wenn der Zeiger am letzten Schritt steht. Vorher reichte
+  -- "in der Naehe des Gastwirts", der Spieler kommt aber vorher oft am Gasthaus vorbei
+  if type(E) == "table" and E[1] and (not V11.FEST_ENDE_LETZTER or (ns.ABSPIEL_I or 1) >= #A) and C_Map and C_Map.GetBestMapForUnit then
+    local m = C_Map.GetBestMapForUnit("player")
+    local pos = m == E[1] and C_Map.GetPlayerMapPosition and C_Map.GetPlayerMapPosition(m, "player")
+    if pos then
+      local px, py = pos.x or (pos.GetXY and select(1, pos:GetXY())), pos.y or (pos.GetXY and select(2, pos:GetXY()))
+      if px and py and ((px - E[2]) ^ 2 + (py - E[3]) ^ 2) ^ 0.5 <= (E[4] or 0.015) then
+        ns.ABSPIEL = nil
+        if ns.TestLog then ns.TestLog("ABSPIEL", "Gastwirt erreicht, feste Liste zu Ende, normaler Plan ab jetzt") end
+        return
+      end
+    end
+  end
+  -- 1.5.00096 (A489 Fix 1): Level und graue Quests zuerst. Ein Schritt, der nur noch graue Aktionen hat (Quest noch nicht im
+  -- Log), zaehlt fuer den Zeiger als erledigt. Vorher blieb er der "naechste offene Schritt", die Regel Abweichung sah
+  -- dann nach 2 Std eine falsche Luecke (Sim Elwynn: Level 10.3, Route plant 7.1 an Schritt 47 = Harlan, grau)
+  local L = (ns.UnitLevel and ns.UnitLevel("player")) or (UnitLevel and UnitLevel("player")) or 1
+  if UnitXP and UnitXPMax then
+    local xm = UnitXPMax("player") or 0
+    if xm > 0 then L = L + (UnitXP("player") or 0) / xm end
+  end
+  local grau = {}
+  local gq = ns.OptGrayQL and ns.OptGrayQL(math.floor(L))
+  local inLog = ns.logProgress or {}
+  if gq then
+    for j = (ns.ABSPIEL_I or 1), #A do
+      for _, a in ipairs(A[j].acts or {}) do
+        local q = tonumber(a.qid)
+        if a.k == "A" and q and q > 0 and tonumber(a.ql) and tonumber(a.ql) <= gq and not inLog[q] then grau[q] = true end
+      end
+    end
+  end
+  -- 1.5.00097 (A489 Skyborne): Schritte ohne Quest Aktion (Ruhestein H, Lehrer V, Buecher K, Flugpunkt F, Binden B) meldet
+  -- OptStepDone nie als erledigt. Der Zeiger blieb daran haengen (Sim Skyborne Allianz Krieger: Ruhestein Schritt 74, bei jeder
+  -- Neu Rechnung wieder ab 74, Lehrer und Abgaben doppelt, Wachhund Abbruch). Jetzt: liegt dahinter schon ein erledigter Schritt
+  -- mit Quest Aktion, zaehlt so ein Schritt als erledigt und faellt auch aus der Kopie
+  local function questSchritt(st)
+    for _, a in ipairs(st.acts or {}) do if a.k == "A" or a.k == "T" or a.k == "O" then return true end end
+    return false
+  end
+  -- 1.5.00099 (festtest 00098, Dun Morogh Krieger bei L1: 125 statt 131 Schritte): "irgendein spaeterer Quest Schritt erledigt"
+  -- war zu grob, OptStepDone meldet manchen Schritt weit hinten schon bei L1 als erledigt, dann fielen alle Lehrer, Binden,
+  -- Ruhestein und Flugpunkt Schritte davor weg. Jetzt nur noch: der NAECHSTE Quest Schritt nach diesem ist erledigt
+  local function naechsterQuestErledigt(k)
+    for j = k + 1, #A do
+      if questSchritt(A[j]) then
+        local ok, done = pcall(ns.OptStepDone or function() return false end, A[j])
+        return ok and done and true or false
+      end
+    end
+    return false
+  end
+  local i = ns.ABSPIEL_I or 1
+  while A[i] do
+    local ok, done = pcall(ns.OptStepDone or function() return false end, A[i])
+    if not (ok and done) and not questSchritt(A[i]) and naechsterQuestErledigt(i) then ok, done = true, true end
+    if not (ok and done) and next(grau) then
+      local alle = #(A[i].acts or {}) > 0
+      for _, a in ipairs(A[i].acts or {}) do
+        if not grau[tonumber(a.qid) or -1] then alle = false; break end
+      end
+      done = alle; ok = true
+    end
+    if ok and done then i = i + 1 else break end
+  end
+  ns.ABSPIEL_I = i
+  if i > #A then
+    ns.ABSPIEL = nil
+    if ns.TestLog then ns.TestLog("ABSPIEL", "alle Schritte der festen Liste erledigt, normaler Plan ab jetzt") end
+    return
+  end
+  -- 1.5.00095 (A487 2, Regel Abweichung): liegt der Spieler mehr als V11.ABSPIEL_VOR Level vor dem naechsten offenen Schritt
+  -- (Instanz, Grinden, Quests ausser der Reihe) oder mehr als V11.ABSPIEL_HINTER dahinter, passt die feste Route nicht mehr:
+  -- Abspiel aus, ab hier rechnet der Planer. Darunter: erledigte Schritte fallen weg, graue Quests (noch nicht im Log) fallen raus
+  local soll = A[i].lvl
+  if soll and (L - soll > V11.ABSPIEL_VOR or soll - L > V11.ABSPIEL_HINTER) then
+    ns.ABSPIEL = nil
+    if ns.TestLog then ns.TestLog("ABSPIEL", ("Abweichung: Level %.1f, Route plant %.1f an Schritt %d, feste Liste aus, normaler Plan ab jetzt"):format(L, soll, i)) end
+    return
+  end
+  local st, nGrau = {}, 0
+  for j = i, #A do
+    if j == i or questSchritt(A[j]) or not naechsterQuestErledigt(j) then   -- 1.5.00099: alter Lehrer/Ruhestein Schritt faellt weg
+      local c = V11.AbspielKopie(A[j])
+      c.acts = c.acts or {}
+      if next(grau) then
+        local keep = {}
+        for _, a in ipairs(c.acts) do
+          if grau[tonumber(a.qid) or -1] then nGrau = nGrau + 1 else keep[#keep + 1] = a end
+        end
+        c.acts = keep
+      end
+      if #c.acts > 0 then st[#st + 1] = c end
+    end
+  end
+  if nGrau > 0 and ns.TestLog then
+    local n = 0
+    for _ in pairs(grau) do n = n + 1 end
+    ns.TestLog("ABSPIEL", ("graue Quests raus: %d Quests, %d Aktionen"):format(n, nGrau))
+  end
+  if #st == 0 then
+    ns.ABSPIEL = nil
+    V11.AbspielLog("aus", "nach den grauen Quests bleibt kein Schritt, feste Liste aus, normaler Plan ab jetzt")   -- 1.5.00096
+    return
+  end
+  opt.steps = st
+  opt.idx = 1
+  opt.abspiel = true
+  if st[#st].lvl then opt.to = st[#st].lvl end
+  if ns.TestLog then ns.TestLog("ABSPIEL", ("Fahrplan aus fester Liste: %d Schritte (ab %d von %d)"):format(#st, i, #A)) end
+end
+-- 1.5.00098 (A497/A498, S Ja): feste Startrouten im Addon. Daten aus FesteRouten.lua (ns.FESTE_ROUTEN["<zone>:<KLASSE>"],
+-- volle Schritte wie im Sim getestet). Laden einmal je Sitzung nach Volk (Startgebiet, Zwerg=Gnom, Orc=Troll) und Klasse, nur
+-- wenn die Einstellung an ist (db.festAus, Standard an) und die Route fuer diesen Charakter noch nicht zu Ende ist (festFertig).
+-- Texte (Quest, NPC, Ziel) kommen beim Laden aus den IDs (Questie, Sprache des Clients), die deutschen in der Datei sind nur
+-- Ersatz. Zeiger (festI) und Ende (festFertig) pro Charakter in den SavedVariables. Sim: nur mit SCEN.fest (pagent setzt sonst
+-- ns.FEST_AUS_SIM), damit alte Planer Tests gleich bleiben
+V11.FEST_ZONE = { Human = "elwynn", Dwarf = "dunmorogh", Gnome = "dunmorogh", NightElf = "teldrassil", Orc = "durotar",
+  Troll = "durotar", Tauren = "mulgore", Scourge = "tirisfal", Undead = "tirisfal" }
+V11.FEST_SPRACHE = { deDE = true, enUS = true }
+V11.FestTexte = function(steps)
+  local function hat(t, id) for _, c in ipairs(t or {}) do if c[1] == id then return true end end return false end
+  local function txt(v) return type(v) == "string" and v ~= "" and v or nil end
+  for _, st in ipairs(steps) do
+    for _, a in ipairs(st.acts or {}) do
+      local q = tonumber(a.qid)
+      if q and q > 0 and (a.k == "A" or a.k == "T" or a.k == "O") then
+        a.quest = txt(Q(q, "name")) or a.quest
+        if a.k == "O" then
+          local objs = Q(q, "objectives")
+          if type(objs) == "table" then
+            local mob = a.npcs and tonumber(a.npcs[1])
+            local n1, n2, n3 = #(objs[1] or {}), #(objs[2] or {}), #(objs[3] or {})
+            local neu
+            if a.item and hat(objs[3], a.item) then neu = I(a.item, "name")
+            elseif mob and hat(objs[1], mob) then neu = N(mob, "name")
+            elseif n1 == 0 and n2 == 0 and n3 == 1 then neu = I(objs[3][1][1], "name")
+            elseif n1 == 0 and n3 == 0 and n2 == 1 then neu = O(objs[2][1][1], "name") end
+            a.obj = txt(neu) or a.obj
+          end
+        end
+      end
+      local npc = tonumber(a.npc)
+      if npc and (a.k == "A" or a.k == "T") then a.who = txt(N(npc, "name")) or a.who end
+      if npc and (a.k == "V" or a.k == "B" or a.k == "F") then a.quest = txt(N(npc, "name")) or a.quest end
+    end
+  end
+end
+V11.FestPruefen = function()
+  if V11.festGeprueft or ns.ABSPIEL or ns.FEST_AUS_SIM or type(ns.FESTE_ROUTEN) ~= "table" or not ns.db then return end
+  V11.festGeprueft = true
+  if ns.db.festAus then return end
+  local loc = GetLocale and GetLocale() or "deDE"
+  if not V11.FEST_SPRACHE[loc] then return end
+  local race = UnitRace and select(2, UnitRace("player"))
+  local cls = UnitClass and select(2, UnitClass("player"))
+  local zone = V11.FEST_ZONE[race or ""]
+  if not zone or not cls then return end
+  local key = zone .. ":" .. cls
+  local R = ns.FESTE_ROUTEN[key]
+  if type(R) ~= "table" or type(R.steps) ~= "table" or #R.steps == 0 then return end
+  if type(ns.db.festFertig) ~= "table" then ns.db.festFertig = {} end
+  if ns.db.festFertig[key] then return end
+  local L = (UnitLevel and UnitLevel("player")) or 1
+  if L >= (tonumber(R.steps[#R.steps].lvl) or 99) - 0.5 then ns.db.festFertig[key] = true; return end
+  -- 1.5.00108 (A523 2, Review 2.2): ganze Liste pruefen. Fehlt eine Quest der Liste in den Quest Daten (anderer Questie Stand,
+  -- Ereignis Quest), laeuft die Liste nicht. Fehlen alle, sind die Daten noch nicht bereit: spaeter nochmal pruefen
+  local qs, fehlt = 0, {}
+  for _, s0 in ipairs(R.steps) do
+    for _, a0 in ipairs(s0.acts or {}) do
+      local q = tonumber(a0.qid)
+      if q and q > 0 and (a0.k == "A" or a0.k == "T" or a0.k == "O") and not fehlt[q] then
+        qs = qs + 1
+        if Q(q, "name") == nil then fehlt[q] = true end
+      end
+    end
+  end
+  local nf = 0
+  for _ in pairs(fehlt) do nf = nf + 1 end
+  if nf > 0 and nf >= qs then V11.festGeprueft = nil; return end
+  if nf > 0 then
+    local l = {}
+    for q in pairs(fehlt) do l[#l + 1] = tostring(q) end
+    table.sort(l)
+    ns.db.festFertig[key] = true
+    if type(ns.db.festGrund) ~= "table" then ns.db.festGrund = {} end
+    ns.db.festGrund[key] = "Quests fehlen in den Daten: " .. table.concat(l, ",", 1, math.min(#l, 8))
+    if ns.TestLog then ns.TestLog("ABSPIEL", ("feste Startroute %s nicht geladen: %d Quests fehlen in den Quest Daten (%s)"):format(key, nf, table.concat(l, ",", 1, math.min(#l, 8)))) end
+    return
+  end
+  local st = V11.AbspielKopie(R.steps)
+  -- 1.5.00110 (A523 1, feste_listen_pruefen): geteilte Routen (Zwerg und Gnom, Orc und Troll) haben Volks Quests, die nur ein
+  -- Volk bekommt (Klassen Brief: 3107/3110/3109 nicht fuer Gnome, 3112 nicht fuer Zwerge, 3082 nicht fuer Orcs). Diese
+  -- Aktionen fallen beim Laden fuer das andere Volk raus, Schritte ohne Aktion auch
+  local VOLK_BIT = { Human = 1, Orc = 2, Dwarf = 4, NightElf = 8, Scourge = 16, Undead = 16, Tauren = 32, Gnome = 64, Troll = 128 }
+  local vb = VOLK_BIT[race or ""]
+  local raus = {}
+  -- 1.5.00111 (A528, S Vorgabe keine Ereignis Quests in den Listen): Geissel Invasion 9260 bis 9265 raus, auch wenn das Ereignis laeuft
+  local EREIGNIS = { [9260] = true, [9261] = true, [9262] = true, [9263] = true, [9264] = true, [9265] = true }
+  do
+    local neu = {}
+    for _, s0 in ipairs(st) do
+      local keep = {}
+      for _, a0 in ipairs(s0.acts or {}) do
+        local q = tonumber(a0.qid)
+        if q and EREIGNIS[q] then raus[q] = true else keep[#keep + 1] = a0 end
+      end
+      if #keep > 0 or #(s0.acts or {}) == 0 then s0.acts = keep; neu[#neu + 1] = s0 end
+    end
+    st = neu
+  end
+  if vb then
+    local neu = {}
+    for _, s0 in ipairs(st) do
+      local keep = {}
+      for _, a0 in ipairs(s0.acts or {}) do
+        local q = tonumber(a0.qid)
+        local m = q and q > 0 and tonumber(Q(q, "requiredRaces"))
+        local low = m and (m % 256) or 0
+        if low > 0 and math.floor(low / vb) % 2 == 0 then raus[q] = true else keep[#keep + 1] = a0 end
+      end
+      if #keep > 0 or #(s0.acts or {}) == 0 then s0.acts = keep; neu[#neu + 1] = s0 end
+    end
+    st = neu
+  end
+  local nr = {}
+  for q in pairs(raus) do nr[#nr + 1] = tostring(q) end
+  table.sort(nr)
+  -- A527: je feste Route eine Zeile, damit K im Test Log von S sieht, dass die Liste geprueft ist
+  if ns.TestLog then ns.TestLog("ABSPIEL", ("Liste geprueft %s: %d Quests, alle in den Quest Daten, Volk %s und Ereignis: %d raus%s"):format(key, qs, tostring(race),
+    #nr, #nr > 0 and (" (" .. table.concat(nr, ",") .. ")") or "")) end
+  local ok, err = pcall(V11.FestTexte, st)
+  if not ok then V11.AbspielLog("fehler", "Fehler (Texte): " .. tostring(err)) end
+  ns.ABSPIEL = st
+  V11.FestStillStart()   -- 1.5.00108 (S1)
+  ns.FOLGE_ENDE = R.ende
+  ns.ABSPIEL_I = (ns.db.festKey == key and tonumber(ns.db.festI)) or 1
+  ns.db.festKey = key
+  ns.festKey = key
+  if ns.TestLog then ns.TestLog("ABSPIEL", ("feste Startroute %s geladen: %d Schritte, ab Schritt %d, im Test %s Min schneller"):format(key, #st, ns.ABSPIEL_I, tostring(R.gewinn))) end
+  -- 1.5.00101 (A502, S): still, keine Chat Meldung beim Laden, nur Log
+end
+V11.FestStand = function()
+  if not ns.festKey or not ns.db then return end
+  if ns.ABSPIEL then ns.db.festI = ns.ABSPIEL_I; return end
+  if type(ns.db.festFertig) ~= "table" then ns.db.festFertig = {} end
+  ns.db.festFertig[ns.festKey] = true
+  if ns.TestLog then ns.TestLog("ABSPIEL", "feste Startroute zu Ende, ab jetzt rechnet der Planer: " .. ns.festKey) end
+  ns.festKey = nil
+end
+-- 1.5.00107 (A512 1, festsim2 00106): die Regel Abweichung griff nur bei einem neuen Fahrplan. Sim Elwynn Schurke: 2 Abgaben
+-- der Liste bei L4.5 uebersprungen, Abweichung erst bei L9.5 (2.5 Std spaeter), 36 Min langsamer als ganz ohne feste Route.
+-- Jetzt: Schritt der Liste uebersprungen oder Quest der Liste abgebrochen, dann feste Liste sofort aus und der Planer rechnet
+-- neu. Dazu baut Sync bei jedem Level Aufstieg den Fahrplan aus der Liste neu (Zeiger weiter, Regel Abweichung prueft dabei)
+V11.FestHatQuest = function(qid)
+  local A = ns.ABSPIEL
+  if type(A) ~= "table" or not qid then return false end
+  for j = (ns.ABSPIEL_I or 1), #A do
+    for _, a in ipairs(A[j].acts or {}) do if tonumber(a.qid) == qid then return true end end
+  end
+  return false
+end
+V11.FestAus = function(grund)
+  if not ns.ABSPIEL then return end
+  ns.ABSPIEL = nil
+  -- 1.5.00108 (A523 2, Review 2.5): Grund je Charakter merken. Aus bleibt aus: FestStand setzt festFertig, nach Reload und
+  -- Schalter aus/an laedt FestPruefen die Liste nicht wieder
+  if ns.db and ns.festKey then
+    if type(ns.db.festGrund) ~= "table" then ns.db.festGrund = {} end
+    ns.db.festGrund[ns.festKey] = tostring(grund)
+  end
+  local opt = ns.db and ns.db.opt
+  if opt then opt.abspiel = nil end
+  if ns.TestLog then ns.TestLog("ABSPIEL", ("%s, feste Liste aus, normaler Plan ab jetzt"):format(tostring(grund))) end
+  if C_Timer and C_Timer.After then
+    C_Timer.After(1, function() if ns.AutoOpt then pcall(ns.AutoOpt, true) end end)
+  elseif ns.AutoOpt then pcall(ns.AutoOpt, true) end
+end
+-- 1.5.00108 (A523 2, S1 Ja 09:36): kommt die feste Liste 10 Min aktive Spielzeit nicht voran (1.5.00109: kein Quest Fortschritt) (Gedraenge, Beute
+-- Pech, Gegner oder NPC nicht da, Quest fehlgeschlagen), geht die Liste aus und der Planer uebernimmt. Aktiv = nicht Pause,
+-- nicht im Flug, nicht tot oder Geist, nicht AFK. Takt 5 s ueber C_Timer.After, laeuft nur solange die Liste an ist
+V11.FEST_STILL_S = 600
+V11.FEST_STILL_TAKT = 5
+V11.FEST_STILL_ORT = 0.06   -- 1.5.00111
+-- 1.5.00112 (A529, festsim2_00111: feste Route weiter ca 45 Min langsamer als 00107): S1 und "Ende nur am letzten Schritt" als
+-- Schalter, Standard aus. Sim kann sie mit addonSetzen einschalten
+V11.FEST_STILL_AN = false
+V11.FEST_ENDE_LETZTER = false
+V11.FestStillTakt = function()
+  local A = ns.ABSPIEL
+  local opt = ns.db and ns.db.opt
+  if not A then V11.festStill = nil; V11.festStillAn = nil; return end
+  if C_Timer and C_Timer.After then C_Timer.After(V11.FEST_STILL_TAKT, function() pcall(V11.FestStillTakt) end) end
+  if not (opt and opt.abspiel and opt.steps) then return end
+  local cur = opt.steps[opt.idx or 1]
+  -- 1.5.00109 (festsim2_00108: Regel griff mitten in normalen Schritten, Priester L6.5 Schritt 11, Paladin L8.3, feste Route
+  -- verlor ihren ganzen Gewinn): "nicht voran" heisst jetzt kein Quest Fortschritt. Jede Aenderung im Questlog (Quest neu,
+  -- abgegeben, Ziel Zaehler, fertig) und jeder neue Schritt setzt die Uhr zurueck. Kills ohne Beute zaehlen nicht als Fortschritt
+  local sig = {}
+  for qid, q in pairs(ns.logProgress or {}) do
+    local o = {}
+    for _, x in ipairs(q.objs or {}) do o[#o + 1] = tostring(x.text) end
+    sig[#sig + 1] = tostring(qid) .. (q.complete and "!" or "") .. table.concat(o, ",")
+  end
+  table.sort(sig)
+  local key = tostring(opt.idx or 1) .. ":" .. tostring(cur) .. "|" .. table.concat(sig, ";")
+  local s = V11.festStill
+  if not s or s.key ~= key then V11.festStill = { key = key, aktiv = 0 }; return end
+  local function U(f, ...) if not f then return false end local ok, v = pcall(f, ...); return ok and v and true or false end
+  if (ns.db and ns.db.paused) or U(UnitOnTaxi, "player") or U(UnitIsDeadOrGhost, "player") or U(UnitIsAFK, "player") then return end
+  -- 1.5.00111 (festsim2_00109: Regel griff noch auf langen Wegen, Paladin L9.1 auf dem Weg, gleich nach dem Neuaufbau beim Level
+  -- Aufstieg): die Uhr laeuft nur, wenn der Spieler am Ort des Schritts ist (gleiche Karte, Abstand bis 0.06). Unterwegs nie
+  if type(cur) == "table" and cur.map and cur.x and cur.y and C_Map and C_Map.GetBestMapForUnit then
+    local m = C_Map.GetBestMapForUnit("player")
+    if m ~= cur.map then return end
+    local pos = C_Map.GetPlayerMapPosition and C_Map.GetPlayerMapPosition(m, "player")
+    if not pos then return end
+    local px, py = pos.x or (pos.GetXY and select(1, pos:GetXY())), pos.y or (pos.GetXY and select(2, pos:GetXY()))
+    if not (px and py) or ((px - cur.x) ^ 2 + (py - cur.y) ^ 2) ^ 0.5 > V11.FEST_STILL_ORT then return end
+  else
+    return
+  end
+  s.aktiv = s.aktiv + V11.FEST_STILL_TAKT
+  if s.aktiv >= V11.FEST_STILL_S then
+    V11.festStill = nil
+    V11.FestAus(("Schritt %d der festen Liste: %d Min kein Quest Fortschritt"):format(opt.idx or 1, math.floor(V11.FEST_STILL_S / 60)))
+  end
+end
+V11.FestStillStart = function()
+  if not V11.FEST_STILL_AN then return end   -- 1.5.00112 (A529): S1 per Schalter, Standard aus (00107 Verhalten)
+  if V11.festStillAn then return end
+  V11.festStillAn = true
+  V11.festStill = nil
+  if C_Timer and C_Timer.After then C_Timer.After(V11.FEST_STILL_TAKT, function() pcall(V11.FestStillTakt) end) end
+end
+V11.FestLevel = function()
+  if not ns.ABSPIEL then return end
+  local opt = ns.db and ns.db.opt
+  if opt and opt.abspiel then
+    opt.abspiel = nil
+    if ns.TestLog then ns.TestLog("ABSPIEL", "Level Aufstieg: Fahrplan aus fester Liste neu, Regel Abweichung prueft") end
+    if ns.OptSync then pcall(ns.OptSync) end
+  end
+end
+ns.V11 = V11 -- 1.5.00012 (Staerke.lua braucht FOE_KILL_UP)
 -- 1.1 (P38, S 11:24): Rechnen sichtbar in Schritten. Stand in Prozent fuers Mini Fenster (nur steigend je Rechnung),
 -- Mini Fenster hoechstens alle STAGE_HUD_S neu. Ein Rechen Stueck ueber LONG_STEP_MS kommt mit Phase ins Test Log
 V11.STAGE_HUD_S = 0.5
@@ -474,6 +1011,88 @@ end
 -- v11d (K 10:05, S 09:55): S Log Zeiten sind langsamer als normal (Berufe, Chat, volle Gebiete beim Start). Zuschlaege
 -- darum klein, aus bereinigtem Median (Median Zusatz pro A/T lag bei 17 s, Schaetzung bei 18 s), Ausreisser zaehlen nicht
 V11.HUB_EXTRA_SEC = 8        -- Questgeber in einem Quest Hub (Dorf)
+-- 1.5.00041j (A371 4, S Ja noetig): die drei natuerlich Schalter standardmaessig an. Sim 56 Seeds bis 60: Zeit gleich
+-- (180,0 gegen 180,0 h), 17 Quests mehr, Pfeil hin und her bis 13 minus 34 Prozent, Ruhestein zum Start minus 36 Prozent
+V11.FOLGE_SOFORT = true
+V11.START_FERTIG = true
+V11.ABGABE_NAH = true
+-- 1.5.00041o (A378, S 17:49): Cluster (Gebiet Pfeil) mit den Werten der Sim Variante F standardmaessig an. /kzcluster schaltet je
+-- Charakter aus und wieder an. Fuer Sim Vergleiche "Cluster aus": scen addonSetzen V11.CLUSTER false
+V11.CLUSTER = true
+-- 1.5.00041q (A381 2, S 18:33 Mulgore): START_ANNEHMEN: alles, was man am eigenen Standort (Umkreis wie Quest Hub, 90 yd)
+-- annehmen kann, kommt ganz nach vorne, bevor der erste Weg losgeht (vorher: zuerst zum Brunnen, dann zurueck zum Haeuptling).
+-- START_RAND: "Startgebiet zuerst" zaehlt Ziele bis zum 1,5 fachen Radius mit (Mulgore: Seherin auf dem Huegel lag knapp
+-- draussen, darum ging es mit Level 3 nach Bluthuf und mit dem Ruhestein zurueck). Fuer Sim Vergleiche: false / nil
+V11.START_ANNEHMEN = true
+-- 1.5.00041t (A390, S seit 1.3): harte Start Regel. Unter Level 5, solange man im Startgebiet ist und dort Quests offen sind,
+-- kein Questziel ausserhalb des Startgebiets (1,5 facher Radius). Unter Level 6 kein neues Binden. false = aus
+V11.START_HART = true
+V11.START_HART_MIN = 3   -- 1.5.00043: harte Start Regel erst ab so vielen Quests im Startgebiet (sonst noroute)
+V11.START_HART_LV = 6    -- 1.5.00045 (A400): harte Start Regel bis unter dieses Level (vorher fest 5)
+V11.START_HART_YD = 500  -- 1.5.00045: Kreis der harten Start Regel hoechstens so gross (Yard um die Mitte)
+V11.START_FLAECHE = true
+-- 1.5.00061 (A417): nach dem Verlassen auch kein Ruhestein zum Startpunkt, kein Binden und kein Lehrer in der Flaeche
+V11.START_FL_DIENSTE = true
+V11.START_FL_STREUNER = true  -- 1.5.00076 (A434): kurz draussen mit noch machbaren Quests drin ist kein Verlassen
+V11.START_FL_KETTE = true    -- 1.5.00080 (A443 2, S Variante c): Kette ueber die Grenze, Folge Quests drin vor dem Verlassen
+V11.START_FL_STREUNER_BIS = 5 -- 1.5.00077: nur bis Level 5 (00076 bei L6,0 bis 6,4: 8 Laeufe ohne Route, 1 machbar drin, Route leer)
+V11.START_FL_ABSCHNITT_LIVE = true  -- 1.5.00074 (A434): naechster Abschnitt live neu, wenn du draussen bist und das Startgebiet noch offen war
+function ns.StartFlDraussenNeu()
+  if not (V11.START_FLAECHE and ns.InStartFlaeche and ns.db and ns.db.startFl and ns.zoneOrder and ns.PlayerMap) then return false end
+  local st = ns.db.startFl[ns.zoneOrder[1]]
+  if not (st and st.drin) then return false end   -- 1.5.00075: auch wenn st.raus schon gesetzt ist (der Plan Abschnitt kann trotzdem drin sein)
+  local m = ns.PlayerMap()
+  local pos = m and C_Map and C_Map.GetPlayerMapPosition and C_Map.GetPlayerMapPosition(m, "player")
+  if not pos then return false end
+  local x, y = pos:GetXY()
+  return not ns.InStartFlaeche(m, x, y)
+end
+V11.START_FL_ZIEL_DRAUSSEN = false  -- 1.5.00072 (A430) an, 1.5.00073 (A433 K) wieder aus: kostet Zeit und legte nie ein Ziel nach draussen
+V11.START_FL_ZIEL_PRUEF = true      -- 1.5.00073 (A433): nur pruefen und ins Log, warum ein Ziel nicht nach draussen geht (aendert nichts)
+V11.START_FL_REST_ZUERST = true  -- 1.5.00069 (A426 1): StartFirst Rest erst Stopps in der Flaeche, dann draussen
+V11.START_FL_REIN_Y = 1500   -- 1.5.00068 (A426 1): Startgebiet Phase a), Weg von draussen zurueck in die Flaeche kostet so viele Yards extra (0 = aus)
+V11.START_FL_GEBER = true  -- 1.5.00066 (A422 2): eine Quest gehoert zum Startgebiet, wenn ihr Geber in der Flaeche steht (Ziele und Abgabe gelten dann als drin)
+V11.START_FL_LEER_AB = 3   -- 1.5.00063 (A419): drin nichts mehr machbar ab diesem Level: Startgebiet gilt als fertig
+ns.START_FL_WEG_F = 4      -- 1.5.00063 (A420): Wegnetz Kosten in der Flaeche nach dem Verlassen mal 4 (Karte.lua Search), kein Durchlauf
+V11.START_FL_KLASSE = false  -- 1.5.00080 (A443 3, S 01:01): Klassen Quests fallen nach dem Verlassen NICHT mehr weg (vorher true). 1.5.00061 (A417): draussen fallen auch Klassen Quests mit einem Ort in der Flaeche weg (Mulgore 854058: 3 Mal zurueck fuer Ruf der Erde)
+function ns.StartFlGesperrt(map, x, y, lv)
+  if not (V11.START_FLAECHE and V11.START_FL_DIENSTE and ns.InStartFlaeche and ns.db and ns.db.startFl and ns.zoneOrder) then return false end
+  local st = ns.db.startFl[ns.zoneOrder[1]]
+  -- 1.5.00063 (start_pruef 00062, Mulgore 854002 L8,5 Lehrer im Startgebiet): auch gesperrt ab START_FL_MAXL (Level der
+  -- Rechnung ns._flL0 oder lv), nicht erst wenn eine Rechnung draussen st.raus gesetzt hat. Lange Routen rechnen nicht neu
+  local L = lv or ns._flL0
+  if not ((st and st.raus) or (L and L >= (V11.START_FL_MAXL or 6.5))) then return false end
+  return ns.InStartFlaeche(map, x, y) and true or false
+end   -- 1.5.00058 (A413): Startgebiet als feste Flaeche (Karte\\Forever\\Startgebiete.lua)
+V11.START_FL_MAXL = 6.5   -- 1.5.00059 (A414, S 18:46): spaetestens mit L6,5 raus, was offen ist faellt weg
+V11.START_FL_KLASSE_DRIN = true  -- 1.5.00125 (A565): im Startgebiet nur Klassen Quests mit Geber drin (oder im Log), keine Reise nach draussen bei L1
+V11.LIVE_CHANCE_AUTO_S = 40     -- 1.5.00128 (S Meldung 01:36): Gelegenheit Annehmen bis 40 s Umweg ohne Klick, 0 = nur Hinweis
+V11.LIVE_CHANCE_AUTO_FREI = 3   -- 1.5.00128: dabei bleiben im Questlog mindestens so viele Plaetze frei
+V11.ITEMSTART_SCHLOSS = { [830] = true }  -- 1.5.00128 (S Meldung 01:59): Start Item in verschlossener Truhe (Die Befehle des Admirals, Benedicts Truhe braucht den Schluessel), nicht als Objekt Start planen
+V11.START_RAND_QL = 5   -- 1.5.00055 (S Teldrassil 22): Startgebiet Radius auch aus Zielen der Quests bis Level 5, die man dort annimmt
+V11.ZONE_FERTIG = true   -- 1.5.00054 (S Durotar 98): verlassene Zone mit Level Ende bis L+2 ist fertig
+V11.ZONE_FERTIG_LV = 2
+-- 1.5.00117 (A543, Dauer 00116: Tirisfal Krieger L59.4 und Mulgore Schamane L51.9 ohne Route, "Zone verlassen ist fertig"
+-- nahm 330 bzw 79 Quests raus, danach 0 Schritte, Grinden aus). S 04.12. 06:39: verlassene Zone gilt nur fuer die
+-- Startgebiete (Zone Level Anfang 1), fuer alles danach nicht. false: wie bis 00116 (jede verlassene Zone)
+V11.ZONE_FERTIG_NUR_START = true
+-- 1.5.00119 (nachweis_v15_00118 Lauf 9, Dun Morogh Schurke Seed 2090008, L50.7: Questlog 40 von 40, 254 Fluege ohne XP im Kreis
+-- Azshara, Gadgetzan, Un'Goro): der Questlog voll Check am Schritt nahm neue Quests raus, der naechste Abschnitt plante sie
+-- wieder ein. Jetzt bleiben Quests, die wegen Questlog voll rausflogen, aus der Planung, solange das Log voll ist
+-- (ns.db.logVollSperre, leer sobald wieder Platz). Quests im Log, Klassen Quests und feste bleiben unberuehrt. false: wie 00118
+V11.LOG_VOLL_SPERRE = true
+-- 1.5.00121 (A549/A550, S 04.12. 16:55 "Schritt mit Klick"): Luecke bei L48.95 (dauer 973362) kam vom vollen Questlog
+-- (40 von 40, 13 lohnen sich nicht). Mit vollem Log nimmt die Route keine neuen Quests, mit Grinden aus blieb sie leer.
+-- Jetzt (S 17:04, A552): fehlt XP im Abschnitt und das Log ist voll, kommt vorne ein Schritt "Questlog aufraeumen" und ein
+-- Fenster mit den Quests, die sich nicht lohnen: Ablehnen (das Addon bricht genau diese ab, nur nach Klick, nicht im Kampf) oder
+-- Nein (sie bleiben, Hinweis). Fertig, sobald wieder 3 Plaetze frei sind oder nichts mehr aufzuraeumen ist, dann rechnet
+-- die Route neu. Grinden bleibt bei Grinden aus aus. false: wie 00120
+V11.LOG_AUFR = true
+V11.LOG_AUFR_FREI = 3
+V11.START_FERTIG_ANNEHMEN = true   -- 1.5.00052 (S Notiz Mulgore 51): draussen auch keine Annehmen im Startgebiet mehr
+V11.FREMD_START_BIS = true   -- 1.5.00051 (A407 2): fremde Startgebiete bei Alles nur unter ihrem Level Ende
+V11.START_ANNEHMEN_FEST = true  -- 1.5.00049 (A400): an der Startstelle alles Annehmbare zuerst, ohne Umweg Grenze
+V11.START_RAND = 1.5
 V11.CITY_EXTRA_SEC = 15      -- Questgeber in einer Stadt
 V11.HUB_RADIUS = 0.05        -- Kartenanteil, wie Quest.lua NearHub
 V11.INDOOR_EXTRA_SEC = 12     -- Questgeber in einem Gebaeude oder auf anderer Hoehe (Stadt.lua innen, grund g/h)
@@ -513,7 +1132,113 @@ V11.OFFROUTE_WAIT_S = 3     -- 1.3zd (P112): Annahme/Abgabe ausserhalb der Route
 V11.OFFROUTE_GAP_S = 30     -- 1.3zd: hoechstens so oft neu planen wegen Annahmen ausserhalb der Route
 V11.OFFROUTE_LOAD_S = 20    -- 1.3zd: so lange nach dem Laden nicht (Questlog und Taschen kommen erst)
 V11.LIVE_MIN_GAP_S = 120   -- 1.3v: automatisch neu frühestens so lange nach der letzten Abschnitt Rechnung   -- 1.3p: Abschnitt live neu, waehrend schon gerechnet wird
+-- 1.5.00030 (A239/A240, S 09:34 "annehmen und spaeter erledigen, wie RestedXP und Zygor, bis 60"): eine Quest, die an
+-- dieser Stelle zu hoch ist, wird nicht mehr ganz gestrichen. Liegt ihr Geber am Weg (Umweg hoechstens FRUEH_UMWEG yd) und
+-- ist im Questlog Platz (20, Reserve FRUEH_RESERVE, Startgebiete bis Level 10 ohne Reserve), wird sie jetzt angenommen,
+-- Ziel und Abgabe kommen in einem spaeteren Abschnitt (dort steht sie im Log). Quests im Log werden nie wegen Level gestrichen,
+-- nur ihr Kampf Ziel wartet, bis das Level reicht. V11.FRUEH = false oder ns.FRUEH_AUS (Sim: SCEN.frueh_aus): wie vorher
+V11.FRUEH = true
+V11.FRUEH_UMWEG = 80
+V11.FRUEH_RESERVE = 3
+V11.FRUEH_GAP = 5
+V11.logN = 0
+-- 1.5.00031 (A257, S 24.11. 00:51): Frueh Annehmen bleibt, aber je Level Band eingestellt. Bis 20 fast alles mitnehmen, danach
+-- nur nah am Weg und knapp ueber dir (wird dann auf der Route auch erledigt), Elite ab 20 nie frueh. Platz im Log bis zur
+-- Grenze ns.LogMax (Forever 40, S), ohne Reserve bis 20. Felder: { bis Level, Level Abstand, Umweg yd, Reserve im Log }.
+-- V11.FRUEH_BAND = false: die Regel von 1.5.00030 (FRUEH_GAP, FRUEH_UMWEG, FRUEH_RESERVE, Log 20)
+-- A262 (K 05:36): in 1.5.00031 aus (Messung 10050 im Rauschen, eher langsamer), Regel wie 00030. Experiment: V11.FRUEH_BAND = V11.FRUEH_BAND_WERTE
+V11.FRUEH_BAND_WERTE = { { 20, 6, 150, 0 }, { 40, 3, 50, 3 }, { 61, 2, 35, 3 } }
+V11.FRUEH_BAND = false
+V11.FRUEH_LOG = 40
+function V11.FruehLogMax()
+  -- gleiche Grenze wie der Rest vom Addon (ns.LogMax, Einstellung, Standard 40)
+  return math.min((ns.LogMax and ns.LogMax()) or V11.FRUEH_LOG, V11.FRUEH_LOG)
+end
+function V11.Frueh(n, nxt, prev, L, fr, D)
+  if (V11.FRUEH == false or ns.FRUEH_AUS) or not (n and n.q) then return false end
+  local lv = math.floor(L)
+  if (n.q.rl or 1) > lv then return false end
+  local gap, umweg, res, logMax
+  if V11.FRUEH_BAND then
+    local e
+    for _, x in ipairs(V11.FRUEH_BAND) do if lv < x[1] then e = x; break end end
+    e = e or V11.FRUEH_BAND[#V11.FRUEH_BAND]
+    gap, umweg, res, logMax = e[2], e[3], e[4], V11.FruehLogMax()
+    if lv >= 20 and n.q.eliteL then return false end
+  else
+    local start = lv <= 10
+    gap, umweg, res, logMax = V11.FRUEH_GAP + (start and 1 or 0), V11.FRUEH_UMWEG, start and 0 or V11.FRUEH_RESERVE, 20
+  end
+  if (n.q.ql or 1) - lv > gap then return false end
+  if fr.n >= logMax - res then return false end
+  if prev and nxt and D then
+    local ok, um = pcall(function() return D(prev, n) + D(n, nxt) - D(prev, nxt) end)
+    if ok and um and um > umweg then return false end
+  end
+  return true
+end
+-- 1.5.00031 (A258 V5): Abgaben buendeln. Schalter V11.ABGABE_BUENDEL (Standard aus, erst Experiment). Liegt eine spaetere
+-- Abgabe hoechstens V11.BUENDEL.YD vom jetzigen Abgabe Ort und sind alle ihre Ziele schon vorher dran, kommt sie gleich mit
+-- (direkt nach der jetzigen Abgabe). Nur nach vorn, also bleiben Vorquests und Level Pruefungen gueltig. Der Teil "Aufstieg
+-- vor dem Klassenlehrer" fehlt noch
+V11.ABGABE_BUENDEL = false
+V11.BUENDEL = { YD = 60, MAX = 30 }
+function V11.Buendeln(route, D)
+  if not (route and D) then return end
+  local B, moved, i = V11.BUENDEL, 0, 1
+  while i <= #route and moved < B.MAX do
+    local n = route[i]
+    if n.kind == "T" and n.q and not n.hearth then
+      local j = i + 2
+      while j <= #route and moved < B.MAX do
+        local m = route[j]
+        local ok = m.kind == "T" and m.q and m.q ~= n.q and not m.hearth and not m.buyAt
+        if ok then
+          local okD, d = pcall(D, n, m)
+          ok = okD and d and d <= B.YD
+        end
+        if ok then
+          for k = i + 1, #route do local o = route[k]; if o ~= m and o.q == m.q and o.kind ~= "T" then ok = false; break end end
+        end
+        if ok then
+          table.remove(route, j); table.insert(route, i + 1, m)
+          moved = moved + 1; i = i + 1
+        end
+        j = j + 1
+      end
+    end
+    i = i + 1
+  end
+  if moved > 0 and ns.TestLog then ns.TestLog("RECHNEN", ("Abgaben gebuendelt: %d Abgaben nach vorn zu einer nahen Abgabe"):format(moved)) end
+  return moved
+end
+-- 1.5.00031 (A258 V2): Zuverlaessigkeit je Quest. Schalter V11.ZUVERL (Standard aus, erst Experiment). Ziele dauern laenger:
+-- Eskorte oder Ereignis (Questie triggerEnd) mal ESKORTE, Kill Ziel mit mehr Stueck als Fundorten (umkaempft, warten auf Respawn)
+-- mal 1 plus WENIG mal (Stueck je Fundort minus 1), hoechstens MAX. Drop Raten rechnet ns.QuestDropKills schon, gelernte Zeit je
+-- Quest ns.StepRatio auch. Log PLAN "Zuverlaessigkeit" fuer die ersten 5 Quests je Rechnung
+V11.ZUVERL = false
+V11.ZV = { ESKORTE = 1.3, WENIG = 0.25, MAX = 1.5 }
+function V11.Zuverl(q, qid)
+  local Z = V11.ZV
+  local esk = Q(qid, "triggerEnd") and true or false
+  local fmax = 1
+  for _, n in ipairs(q.nodes or {}) do
+    if n.kind == "O" and n.dur then
+      local f = esk and Z.ESKORTE or 1
+      local nsp = n.npcs and n.pts and #n.pts or 0
+      if n.count and nsp > 0 and n.count > nsp then f = f * math.min(Z.MAX, 1 + Z.WENIG * (n.count / nsp - 1)) end
+      if f > 1 then n.dur = n.dur * f; if f > fmax then fmax = f end end
+    end
+  end
+  q.zuverl = fmax
+  if fmax > 1 and ns.TestLog and (V11.zvN or 0) < 5 then
+    V11.zvN = (V11.zvN or 0) + 1
+    ns.TestLog("PLAN", ("Zuverlaessigkeit %s (%d): Ziele mal %.2f%s"):format(tostring(q.name), qid, fmax, esk and ", Eskorte oder Ereignis" or ""))
+  end
+end
 V11.FOE_KILL_UP = 2              -- 1.3m: Kill Ziel hoechstens so viel ueber dir (Schluss Pruefung mit echtem Level)
+-- 1.5.00031 (A258 V1): mit ns.GEGNER.AN (Core.lua) kommt die Grenze je Klasse und gelernt, sonst wie bisher
+ns.FoeUpOr = ns.FoeUpOr or function(d) return d end
 V11.REST_QL_UP = 4
 -- 1.3ze (P67, K 07:12): Nach 60 und keine Quest mehr machbar: Vorschlag statt leerer Route
 function V11.RestSuggest()
@@ -611,7 +1336,7 @@ function V11.Cities()
   V11.cityList = cityList
   local A = _G.FWW_AUTO_STADT
   local st = A and A.forever and A.forever.staedte
-  for _, c in pairs(type(st) == "table" and st or {}) do
+  for _, c in ns.P(type(st) == "table" and st or {}) do
     if type(c) == "table" and type(c.rect) == "table" and #c.rect == 4 then cityList[#cityList + 1] = c end
   end
   return cityList
@@ -695,7 +1420,7 @@ local function PickDroppers(list, allowed, ql, max)
   for i, npc in ipairs(list) do
     local sp, n = N(npc, "spawns"), 0
     if type(sp) == "table" then
-      for area, co in pairs(sp) do
+      for area, co in ns.P(sp) do
         local ui = Ui(area)
         local par = ui and ns.cityParent and ns.cityParent[ui]
         if ui and (allowed[ui] or (par and allowed[par])) and type(co) == "table" then n = n + #co end
@@ -725,7 +1450,288 @@ ns.PickDroppers = PickDroppers
 ns.LVL_UNKNOWN = 9999
 -- 20.3r: ab so vielen verschiedenen Droppern gilt ein Sammel Item als Zufall Drop (Alles: erst auf Max Level)
 local RANDOM_DROP_N = 12
+-- 1.5.00007 (A067 Stufe 1, S Ja 18:47): Quests, die ueber ein Item starten, das man sich holen kann. Vorher kamen nur
+-- Item Starter in die Route, deren Item schon in der Tasche lag (ns.bagStartQ). Jetzt auch: Item beim Haendler kaufen,
+-- aus einem Objekt in der Welt nehmen (Kiste, Buch, Rolle) oder als Belohnung einer Quest (dann Folge Quest von ihr).
+-- Schalter ns.ITEM_START (nil = altes Verhalten). DROP und BONUS sind Stufe 2 (1.5.00008).
+-- 1.5.00008 (Stufe 2): DROP = Drop Schritt (N Kills am Dropper, dann Item anklicken), BONUS = Hinweis bei geplanten Kills
+-- 1.5.00011 (A097 1): vexp2 als Standard (ZONE2 = 0 und POLSTER_BIS = 0 schaltet ab)
+ns.EXP2 = ns.EXP2 or { NAME = "vexp2", ZONE2 = 1, POLSTER_BIS = 20 }
+ns.ITEM_START = ns.ITEM_START or { KAUF = 1, OBJEKT = 1, BELOHNUNG = 1, DROP = 1, BONUS = 1, N_MAX = 15, BLOCK_N = 8 }
+-- einmal je Sitzung: Herkunft der Start Items fuer alle Quests ohne NPC und Objekt Geber (ns.itemStartSrc[qid])
+function V11.ItemStartScan(ids)
+  if ns.itemStartSrc or not ns.ITEM_START then return end
+  local IS = ns.ITEM_START
+  local src, n = {}, { kauf = 0, objekt = 0, belohnung = 0, drop = 0, zufall = 0, ohne = 0 }
+  local byNpc = {}
+  for _, qid in ipairs(ids) do
+    local sb = Q(qid, "startedBy")
+    local its = type(sb) == "table" and sb[3]
+    if type(its) == "table" and its[1] and not (sb[1] and sb[1][1]) and not (sb[2] and sb[2][1]) then
+      local f, dz
+      for k, it in ipairs(its) do
+        if k > 3 then break end
+        local d = (IS.DROP == 1 or IS.BONUS == 1) and I(it, "npcDrops")
+        if not dz and type(d) == "table" and d[1] then dz = { art = "drop", item = it, list = d } end
+        local v, ob, rw = I(it, "vendors"), I(it, "objectDrops"), I(it, "questRewards")
+        if IS.KAUF == 1 and type(v) == "table" and v[1] then f = { art = "kauf", item = it, list = v }
+        elseif IS.OBJEKT == 1 and type(ob) == "table" and ob[1] then f = { art = "objekt", item = it, list = ob }
+        elseif IS.BELOHNUNG == 1 and type(rw) == "table" and rw[1] and rw[1] ~= qid then f = { art = "belohnung", item = it, list = rw } end
+        if f then break end
+      end
+      -- Drop ohne Rate in den Daten (cMaNGOS kennt nur Ziel Items): Klasse nach Zahl der Dropper
+      if not f and dz then
+        f = dz
+        local nd = #dz.list
+        f.rate = nd <= 3 and 0.5 or (nd < RANDOM_DROP_N and 0.1 or 0.03)
+        f.zufall = nd >= RANDOM_DROP_N or nil
+        -- Rate aus Polestar, wenn da: bester Dropper zaehlt, Liste nur noch Dropper mit Rate
+        local pr = V11.PSRate(dz.item)
+        if pr then
+          local mx, keep = 0, {}
+          for _, npc in ipairs(dz.list) do local c = pr[npc]; if c and c > 0 then keep[#keep + 1] = npc; if c > mx then mx = c end end end
+          if mx > 0 then f.rate, f.rateQ, f.list = math.min(1, mx / 100), "polestar", keep; f.zufall = (#keep >= RANDOM_DROP_N and mx < 5) or nil; n.ps = (n.ps or 0) + 1 end
+        end
+        if f.zufall then n.zufall = n.zufall + 1 end
+        for k, npc in ipairs(dz.list) do if k > 40 then break end byNpc[npc] = byNpc[npc] or {}; table.insert(byNpc[npc], { qid = qid, item = dz.item }) end
+      end
+      if f then
+        src[qid] = f; n[f.art] = n[f.art] + 1
+        -- Belohnung: die Quest mit dem Item wird Vorquest (wie vorquest_fehlt in der Daten Korrektur)
+        if f.art == "belohnung" and ns.DK and ns.DK.quest then
+          local e = ns.DK.quest[qid] or {}
+          ns.DK.quest[qid] = e
+          e.pre = e.pre or {}
+          local da = false
+          for _, x in ipairs(e.pre) do if x == f.list[1] then da = true end end
+          if not da then table.insert(e.pre, f.list[1]) end
+        end
+      else n.ohne = n.ohne + 1 end
+    end
+  end
+  ns.itemStartSrc = src
+  ns.dropStartByNpc = byNpc
+  if ns.TestLog then ns.TestLog("ITEMSTART", ("kauf %d objekt %d belohnung %d drop %d (Rate aus Polestar %d, Zufall %d nur nebenbei), ohne %d"):format(n.kauf, n.objekt, n.belohnung, n.drop, n.ps or 0, n.zufall, n.ohne)) end
+end
+-- 1.5.00008: Quest ohne Geber in Questie und ohne Daten Korrektur (fuer das Lernen im Spiel, Zeile GEBER)
+function ns.GeberFehlt(qid)
+  local sb = Q(qid, "startedBy")
+  local has = type(sb) == "table" and ((sb[1] and sb[1][1]) or (sb[2] and sb[2][1]) or (sb[3] and sb[3][1]))
+  if has then return false end
+  return not (ns.DKGiver and ns.DKGiver(qid, false))
+end
+-- Drop Quest erlaubt? nil = ja, sonst Grund
+function V11.DropWhy(qid, f)
+  local IS = ns.ITEM_START
+  if IS.DROP ~= 1 then return "Item Start Drop, Schalter aus" end
+  if f.zufall then return "Item Start Drop Zufall (nur nebenbei)" end
+  if ns.db and ns.db.dropMiss and ns.db.dropMiss[qid] then return "Drop kam nicht (nur noch nebenbei)" end
+  ns.dropCandN = (ns.dropCandN or 0) + 1
+  if ns.dropCandN > (IS.BLOCK_N or 8) then return "Item Start Drop, Kappung je Planung" end
+end
+-- 1.5.00008 (A075, S Ja 19:34): Drop Chance je NPC aus Polestar forever-db (StartDrops.lua), in Prozent
+function V11.PSRate(item)
+  local t = ns.psStartDrop
+  if not t then
+    t = {}
+    for it, rest in (ns.PS_START_DROP or ""):gmatch("(%d+)=([^;]+)") do
+      local m = {}
+      for npc, c in rest:gmatch("(%d+):([%d%.]+)") do m[tonumber(npc)] = tonumber(c) end
+      t[tonumber(it)] = m
+    end
+    ns.psStartDrop = t
+  end
+  return t[item]
+end
+-- Annehmen Ort fuer ein Start Item: fuellt pts, gibt Text und NPC (Haendler oder Abgabe NPC) zurueck
+function V11.ItemStartPunkt(f, allowed, pts)
+  local iname = (ns.Api and ns.Api.GetItemInfo and ns.Api.GetItemInfo(f.item)) or I(f.item, "name") or TR"Gegenstand"
+  if f.art == "kauf" then
+    for k, v in ipairs(f.list) do
+      if k > 6 then break end
+      Spawns(N(v, "spawns"), allowed, pts, 3)
+      if #pts > 0 then return (TR"Kaufen bei %s: %s, dann anklicken"):format(N(v, "name") or "?", iname), v end
+    end
+  elseif f.art == "objekt" then
+    for k, ob in ipairs(f.list) do
+      if k > 6 then break end
+      Spawns(O(ob, "spawns"), allowed, pts, 3)
+      if #pts > 0 then return (TR"%s anklicken, %s nehmen und anklicken"):format(O(ob, "name") or "?", iname), nil, ob end
+    end
+  elseif f.art == "belohnung" then
+    local rq = f.list[1]
+    local fb = Q(rq, "finishedBy")
+    local npc, obj = fb and fb[1] and fb[1][1], fb and fb[2] and fb[2][1]
+    if npc then Spawns(N(npc, "spawns"), allowed, pts, 3) end
+    if #pts == 0 and obj then Spawns(O(obj, "spawns"), allowed, pts, 3) end
+    if #pts > 0 then return (TR"Nach der Abgabe von %s: %s anklicken"):format(Q(rq, "name") or "?", iname), npc end
+  end
+end
+-- 1.5.00011 (A097 3, Haengt Liste p219 00008: 10 von 14 haengen beim Annehmen ohne fertige Vorquest): letzte Pruefung
+-- des fertigen Plans. Annehmen nur, wenn alle Vorquests (preQuestGroup) und eine davon (preQuestSingle) erledigt sind
+-- oder im Plan VORHER abgegeben werden. Sonst fliegt die Quest (Annehmen, Ziele, Abgeben) samt Folgequests raus.
+-- Schalter ns.PRE_GUARD = false = alt
+function V11.PreGuard(steps, complete)
+  if ns.PRE_GUARD == false or type(steps) ~= "table" then return 0 end
+  local turned, drop, n = {}, {}, 0
+  local function Done(id) return (complete and complete[id]) or turned[id] end
+  for _, st in ipairs(steps) do
+    for _, a in ipairs(st.acts or {}) do
+      if a.k == "A" and a.qid and not drop[a.qid] then
+        local g, sg = Q(a.qid, "preQuestGroup"), Q(a.qid, "preQuestSingle")
+        local ok = true
+        if type(g) == "table" then for _, id in ipairs(g) do if type(id) == "number" and id > 0 and not Done(id) then ok = false; break end end end
+        if ok and type(sg) == "table" and #sg > 0 then
+          local any = false
+          for _, id in ipairs(sg) do if Done(id) then any = true; break end end
+          if not any then ok = false end
+        end
+        if not ok then drop[a.qid] = true; n = n + 1 end
+      elseif a.k == "T" and a.qid and not drop[a.qid] then
+        turned[a.qid] = true
+      end
+    end
+  end
+  if n == 0 then return 0 end
+  for i = #steps, 1, -1 do
+    local acts = steps[i].acts or {}
+    for j = #acts, 1, -1 do
+      local a = acts[j]
+      if a.qid and drop[a.qid] and (a.k == "A" or a.k == "O" or a.k == "T") then table.remove(acts, j) end
+    end
+    if #acts == 0 then table.remove(steps, i) end
+  end
+  if ns.TestLog then
+    local l = {}
+    for id in ns.P(drop) do if #l < 8 then l[#l + 1] = tostring(id) end end
+    ns.TestLog("RECHNEN", ("Vorquest Wache: %d Quests ohne fertige Vorquest aus dem Plan (%s)"):format(n, table.concat(l, ",")))
+  end
+  return n
+end
+-- 1.5.00012 (A101 1, K: ATT Quests kommen kaum in die Kandidaten): je 3 Level einmal eine Zeile ATTWHY mit dem Grund
+-- je ATT Quest (FWW_DATEN_ATT): geplant, erledigt, nicht in Questie, Level ausserhalb, sonst der Grund aus "warum"
+V11.attWhyDone = {}
+function V11.AttWhy(L0, complete, steps, sim)
+  if not (ns.TestLog and FWW_DATEN_ATT and FWW_DATEN_ATT.forever and type(FWW_DATEN_ATT.forever.quest) == "table") then return end
+  local b = math.floor((L0 or 1) / 3)
+  if V11.attWhyDone[b] then return end
+  V11.attWhyDone[b] = true
+  local inIds = {}
+  for _, id in ipairs(ns.optIdsAll or {}) do inIds[id] = true end
+  local planned = {}
+  for _, st in ipairs(steps or {}) do for _, a in ipairs(st.acts or {}) do if a.qid then planned[a.qid] = true end end end
+  local cnt, ex = {}, {}
+  local function Add(r, id)
+    cnt[r] = (cnt[r] or 0) + 1
+    ex[r] = ex[r] or {}
+    if #ex[r] < 5 then ex[r][#ex[r] + 1] = tostring(id) end
+  end
+  local wq = ns.optWhyQ or {}
+  for id, e in ns.P(FWW_DATEN_ATT.forever.quest) do
+    if type(id) == "number" and type(e) == "table" and e.fehlt_geber then
+      if planned[id] then Add("geplant", id)
+      elseif complete and complete[id] then Add("erledigt", id)
+      elseif not inIds[id] then Add("nicht in Questie", id)
+      elseif wq[id] then Add(tostring(wq[id]):sub(1, 50), id)
+      else
+        local ok, ql, rl = ns.OptQLvl(id)
+        if not ok or not ql then Add("kein Level in Questie", id)
+        else Add(("Level %s nicht dran"):format((ql > L0 + 2) and "hoeher" or "tiefer"), id) end
+      end
+    end
+  end
+  local t = {}
+  for r, n in ns.P(cnt) do t[#t + 1] = ("%s %d (%s)"):format(r, n, table.concat(ex[r], ",")) end
+  table.sort(t)
+  ns.TestLog("ATTWHY", ("Level %d, ATT Geber Quests: %s"):format(L0 or 0, table.concat(t, " | ")))
+end
+-- 1.5.00016 (A112 2): Faktor auf die Kampfzeit und Pause je Kill (Sekunden, Essen und Erholen) je Klasse.
+-- Nur Klassen ohne eigene Heilung, die anderen bleiben wie bisher. Werte aenderbar in V11.KK
+V11.KK = { WARRIOR = { 1.15, 8 }, ROGUE = { 1.10, 6 } }
+-- 1.5.00021 (A129 d 11): Ruhestein binden. HB alt (Standard), HB2 mit ns.RUHE_AKTIV = true: frei = Umweg ohne Aufschlag (s),
+-- fakt und plus = so viel mehr muss der Ruhestein je Sekunde Umweg darueber sparen, min = kleinste Ersparnis (s) fuers Binden
+V11.HB = { frei = 15, fakt = 3, plus = 120, min = 120 }
+V11.HB2 = { frei = 30, fakt = 2, plus = 60, min = 60 }
+-- 1.5.00023 (A161, S 17:49): Kettenschutz Standard an (10033 +0.9 Std, fuehlt sich runder an). Aus nur mit ns.KETTEN_SCHUTZ = false
+if ns.KETTEN_SCHUTZ == nil then ns.KETTEN_SCHUTZ = true end
+-- 1.5.00025 (A174, 10046): nur lohnende Belohnungen Standard an, aus mit ns.BELOHNUNG_LOHNEND = false
+if ns.BELOHNUNG_LOHNEND == nil then ns.BELOHNUNG_LOHNEND = true end
+V11.UPG_MIN_PCT = 10 -- 1.5.10046 (A174): Belohnung zaehlt erst ab 10 Prozent besser
+V11.UPG_UMWEG_S = 180 -- 1.5.10046 (A174): und nur bei Umweg bis 3 Min
+V11.KS_REST = 2 -- 1.5.00021 (A149 1): Kettenschutz ab so vielen weiteren Quests in der Reihe
+V11.GRENZ_F = 3 -- 1.5.00021 (A151): Grenzwert schwache Quests 0.2 mal 3 = 0.6 (mit kein Grinden), ns.GRENZ_ALT = true = 0.2
+-- 1.5.00021 (A143, S 02:23: Regeln je Level Abschnitt): Tabelle ns.EXP_AB = { { bis = 10, thrF = 1, cpenF = 1, hubF = 1 }, ... }
+-- je Level Grenze (bis einschliesslich). Ohne Tabelle (Standard) keine Wirkung. Werte sind Faktoren auf die normalen Werte
+function V11.ABVal(key, L)
+  local t = ns.EXP_AB
+  if type(t) ~= "table" then return nil end
+  L = math.floor(L or 1)
+  for _, e in ipairs(t) do if L <= (e.bis or 60) then return e[key] end end
+  return nil
+end
+-- 1.5.00021 (A134 A135): Flugpunkt holen nach Nutzen. BASE_S spaetere Abschnitte, PER_USE_S je lange Strecke (ab LEG_YD)
+-- dieser Route, die bis R_YD am Flugmeister beginnt oder endet, MAX_S hoechster erlaubter Umweg
+-- 1.5.00022 (A157, S 11:49: 10038 als Standard): Nutzen Grundwert 120 statt 60 s, Umweg bis 300 statt 150 s
+V11.FP = { BASE_S = 120, PER_USE_S = 45, R_YD = 500, LEG_YD = 800, MAX_S = 300, NAH_S = 60, STADT = true }   -- 1.5.00057 NAH_S, STADT
+function V11.HBWerte() return ns.RUHE_AKTIV == true and V11.HB2 or V11.HB end
+function V11.KlassKill(raw, count)
+  local _, cls = UnitClass("player")
+  if ns.simClass then cls = ns.simClass end
+  local k = cls and V11.KK[cls]
+  if not k then return raw end
+  return raw * k[1] + (count or 1) * k[2]
+end
+-- 1.5.00012 (A101 2): neuer Forever Gegner (Nummer ab 240000) ohne Rang in den Daten, benannter Einzelner (1 bis 2 Fundorte)
+function V11.NamedElite(id, nSpawn)
+  if not (id and id >= 240000 and nSpawn and nSpawn > 0 and nSpawn <= 2) then return false end
+  return N(id, "rank") == nil
+end
+-- 1.5.00012: Ruf Bedingung aus ATT (FWW_DATEN_ATT_RUF). true = ok oder keine Bedingung. Unbekannte Fraktion zaehlt als 0
+function V11.RufOK(qid)
+  local r = FWW_DATEN_ATT_RUF and FWW_DATEN_ATT_RUF[qid]
+  if not r then return true end
+  local v
+  if GetFactionInfoByID then
+    local ok, _, _, _, _, _, bv = pcall(GetFactionInfoByID, r[1])
+    if ok then v = bv end
+  end
+  if v == nil and C_Reputation and C_Reputation.GetFactionDataByID then
+    local ok, fd = pcall(C_Reputation.GetFactionDataByID, r[1])
+    if ok and type(fd) == "table" then v = fd.currentStanding end
+  end
+  -- 1.5.00019 (A121): geheimer Wert nie vergleichen
+  if ns.Api and ns.Api.Num then v = ns.Api.Num(v) elseif type(v) ~= "number" then v = nil end
+  return (v or 0) >= r[2], v or 0
+end
+-- 1.5.00018: Vorquest noch unterwegs? Im Questlog, oder in der Route im aktuellen Schritt oder davor (noch nicht erledigt)
+function V11.PrePending(pre)
+  if not pre then return false end
+  if ns.logProgress and ns.logProgress[pre] then return true end
+  if C_QuestLog and C_QuestLog.IsOnQuest then local ok, on = pcall(C_QuestLog.IsOnQuest, pre); if ok and on then return true end end
+  local o = ns.db and ns.db.opt
+  if not (o and o.steps) then return false end
+  for i = 1, math.min(#o.steps, (o.idx or 1)) do
+    for _, b in ipairs(o.steps[i].acts or {}) do
+      if b.qid == pre and (b.k == "T" or b.k == "A" or b.k == "O") then return true end
+    end
+  end
+  return false
+end
+-- 1.5.00012: fehlende Vorquest im Spiel (nil = alles da). Gruppe: alle noetig, Single: eine noetig
+function V11.PreMissing(qid, done)
+  if not (qid and done) then return end
+  local g, sg = Q(qid, "preQuestGroup"), Q(qid, "preQuestSingle")
+  if type(g) == "table" then
+    for _, id in ipairs(g) do if type(id) == "number" and id > 0 and not done(id) then return id end end
+  end
+  if type(sg) == "table" and #sg > 0 then
+    for _, id in ipairs(sg) do if done(id) then return end end
+    return sg[1]
+  end
+end
+-- vwhy (A066): Unter Grund, warum BuildQuest nil gibt (nur fuer den WARUM Text), in ns.bqWhy (keine neuen locals, Grenze 200)
 local function BuildQuest(qid, allowed, cont, inLog, prog)
+  ns.bqWhy = nil
   local name = Q(qid, "name") or (TR"Quest " .. qid)
   local okL, ql, rl = ns.OptQLvl(qid)
   if not okL then ql, rl = nil, nil end
@@ -735,6 +1741,12 @@ local function BuildQuest(qid, allowed, cont, inLog, prog)
   -- ueberspringen: allein nicht planen (zb Chasing A-Me 01, Item nur hergestellt oder von Elite in anderen Zonen)
   if dq and dq.skip and not inLog and not (IsInGroup and IsInGroup()) then
     if ns.DKLog then ns.DKLog("Quest", qid, "ueberspringen") end
+    ns.bqWhy = "Daten Korrektur ueberspringen"
+    return nil
+  end
+  -- 1.5.00012 (Haengt Liste p219, 93035): Ruf zu tief, der Geber bietet die Quest nicht an. Schalter ns.ATT_DK
+  if not inLog and ns.ATT_DK ~= false and V11.RufOK and not V11.RufOK(qid) then
+    ns.bqWhy = "Ruf zu tief (ATT)"
     return nil
   end
   densePrefer = SIMMAP or (C_Map and C_Map.GetBestMapForUnit and C_Map.GetBestMapForUnit("player")) or nil
@@ -769,7 +1781,7 @@ local function BuildQuest(qid, allowed, cont, inLog, prog)
     if type(cont) == "number" and c ~= cont then return nil end
     if type(cont) == "table" and not cont[c] then return nil end
     local n = { q = q, kind = kind, map = map, x = x, y = y, wx = wx, wy = wy, dur = dur, cont = c }
-    for k, v in pairs(extra or {}) do n[k] = v end
+    for k, v in ns.P(extra or {}) do n[k] = v end
     return n
   end
 
@@ -781,7 +1793,7 @@ local function BuildQuest(qid, allowed, cont, inLog, prog)
     local wp = N(npc, "waypoints")
     if type(wp) ~= "table" then return end
     local flat = {}
-    for area, paths in pairs(wp) do
+    for area, paths in ns.P(wp) do
       if type(paths) == "table" then
         local pts = {}
         for _, path in ipairs(paths) do
@@ -807,17 +1819,47 @@ local function BuildQuest(qid, allowed, cont, inLog, prog)
     if npc then Spawns(N(npc, "spawns"), allowed, pts, 3); who = N(npc, "name") end
     if #pts == 0 and obj then Spawns(O(obj, "spawns"), allowed, pts, 3); who = O(obj, "name") end
     -- 1.3q (Daten 13): Questie hat keinen Geber, dann der Lueckenfueller aus der Korrektur (nur mit Ort, nicht im Dungeon)
-    if #pts == 0 and not npc and not obj and ns.DKGiver then
+    -- 1.5.00008 (A079): auch wenn Questie einen Geber ohne Spawn hat (NPC oder Objekt)
+    if #pts == 0 and ns.DKGiver then
       local g = ns.DKGiver(qid, false)
-      if g and g.map and g.x and not g.innen and (not allowed or allowed[g.map]) then pts[1] = { g.map, g.x, g.y }; who = g.name end
+      if g and g.map and g.x and not g.innen and (not allowed or allowed[g.map]) then
+        pts[1] = { g.map, g.x, g.y }; who = (g.npc and N(g.npc, "name")) or g.name
+        if g.npc and not npc then npc = g.npc end   -- 1.5.00011 (ATT): NPC Nummer fuer Name und Pfeil
+      end
     end
     local p = pts[1]
     -- 1.3zd (P112): Quest startet ueber ein Item in deiner Tasche: Annehmen am ersten Ziel (Item anklicken), siehe unten
     local bagIt = not p and not npc and not obj and ns.bagStartQ and ns.bagStartQ[qid] or nil
-    if not p and not bagIt then return nil end
+    -- 1.5.00007 (A067 Stufe 1): Start Item holen (Haendler, Objekt, Belohnung)
+    local isrc = not p and not bagIt and not npc and not obj and ns.itemStartSrc and ns.itemStartSrc[qid] or nil
+    local inpc, iobj
+    if isrc and isrc.art == "drop" then
+      local why = V11.DropWhy(qid, isrc)
+      if why then ns.bqWhy = why; return nil end
+      q.dropPend = isrc   -- Drop Schritt kommt unten, wenn die Ziele gebaut sind (braucht Obj)
+    elseif isrc and isrc.art == "objekt" and V11.ITEMSTART_SCHLOSS and V11.ITEMSTART_SCHLOSS[qid] then
+      ns.bqWhy = "Item Start in verschlossener Truhe (Schluessel noetig)"; return nil
+    elseif isrc then
+      who, inpc, iobj = V11.ItemStartPunkt(isrc, allowed, pts)
+      p = pts[1]
+      if p then q.startItem = isrc else ns.bqWhy = "Item Start, Ort ausserhalb erlaubter Zonen"; return nil end
+    end
+    if not p and not bagIt and not q.dropPend then
+      if npc or obj then
+        local p2 = {}
+        if npc then Spawns(N(npc, "spawns"), any, p2, 1) end
+        if #p2 == 0 and obj then Spawns(O(obj, "spawns"), any, p2, 1) end
+        ns.bqWhy = (#p2 == 0) and (obj and not npc and "kein Geber Ort (Objekt ohne Spawn)" or "kein Geber Ort (ohne Spawn)") or "Geber ausserhalb erlaubter Zonen"
+      elseif sb and sb[3] and sb[3][1] then ns.bqWhy = "Item Start ohne Item"
+      else ns.bqWhy = "kein Geber in den Daten" end
+      return nil
+    end
     if p then
-      local n = Node("A", p[1], p[2], p[3], ACC_SEC, { who = who or "?", npc = npc })
-      if not n then return nil end
+      -- 1.5.00007 (A067): Objekt Geber und Item Starter merken (Text, Kartenpunkt). Weiter geht es wie immer erst,
+      -- wenn die Quest im Log steht (ActDone)
+      local n = Node("A", p[1], p[2], p[3], ACC_SEC, { who = who or "?", npc = npc or inpc,
+        objGeber = (obj or iobj) and true or nil, startItem = isrc and isrc.item or nil, startArt = isrc and isrc.art or nil })
+      if not n then ns.bqWhy = World(p[1], p[2], p[3]) and "Geber auf anderem Kontinent" or "Geber Karte oder Zone fehlt"; return nil end
       n.dur = n.dur + V11.PlaceExtra(n)
       q.A = n
       densePrefer = n.map
@@ -838,15 +1880,18 @@ local function BuildQuest(qid, allowed, cont, inLog, prog)
       if r == 1 or r == 2 then xpMul = xpMul * 2 end
     end
     local c, mem, r, cn = Densest(list, count)
-    if not c then return false end
+    if not c then ns.bqWhy = "Ziel ohne Ort"; return false end
     q.lastBest = c
     local f = DensityFactor(c, r, cn, count, unit)
     if ns.dbgDens then ns.dbgDens[#ns.dbgDens + 1] = { f, r, cn, count, isKill } end
     -- 1.3zzh (P133 Teil c): gemessener Faktor echt gegen geplant je Quest (eigen, sonst geteilt), raw bleibt fuers Messen
     local raw = count * unit * f + (wait or 0)
+    -- 1.5.00016 (A112 2, K Ja): Klassen ohne Heilung (Krieger, Schurke) brauchen je Kill laenger und machen Essen Pausen.
+    -- Kill Ziele dann teurer werten, damit Bring, Sprech und Sammel Quests eher gewinnen. Schalter ns.KLASSE_KILL_WERT = true
+    if isKill and ns.KLASSE_KILL_WERT == true and V11.KlassKill then raw = V11.KlassKill(raw, count) end
     local sr = ns.StepRatio and ns.StepRatio(qid)
-    local n = Node("O", c[1], c[2], c[3], sr and raw * sr or raw, { obj = nm, count = count, npcs = npcs, pts = mem, dens = f, wait = wait, raw = raw })
-    if not n then return false end
+    local n = Node("O", c[1], c[2], c[3], sr and raw * sr or raw, { obj = nm, count = count, npcs = npcs, pts = mem, dens = f, wait = wait, raw = raw, allPts = list })
+    if not n then ns.bqWhy = (World(c[1], c[2], c[3]) and "Ziel auf anderem Kontinent" or "Ziel Karte oder Zone fehlt"); return false end
     table.insert(q.nodes, n)
     if isKill then
       -- XP der Kills zaehlt beim Ziel (dort steigst du auf), nicht erst beim Abgeben
@@ -886,6 +1931,10 @@ local function BuildQuest(qid, allowed, cont, inLog, prog)
       local ks = (ml and ml > 0 and ns.KillSeconds) and ns.KillSeconds(ml - (ns.simLevel or UnitLevel("player"))) or killSec
       local list = Spawns(N(c[1], "spawns"), allowed, nil, 60)
       local nSpawn = #list
+      -- 1.5.00012 (A101 2, p219 00011: Quakis Kopf 248278, Eine duestere Wahrheit 264082, Baron Marinous 270294): neue
+      -- Forever Gegner haben in den Daten oft keinen Rang. Ein benannter Einzelner (1 bis 2 Fundorte) ohne Rang zaehlt
+      -- dann wie Elite. Schalter ns.ELITE_FIX
+      if ns.ELITE_FIX ~= false and IsFoe(c[1]) and V11.NamedElite(c[1], nSpawn) then EliteMob(mx or ((q.ql or 1) + 1)) end
       AddPatrol(c[1], list, nSpawn)
       -- 19.31 (Saschas Runde: Spitzhauer geschaetzt 1222 s, echt 205 s): ohne Zahl im Text galten 8 Stueck. Ein Mob mit
       -- nur 1 bis 2 Fundorten ist ein benannter Einzelner, dann ist es 1
@@ -997,8 +2046,12 @@ local function BuildQuest(qid, allowed, cont, inLog, prog)
           if mx and mx > (q.mobMax or 0) then q.mobMax = mx end
           -- 19.31: sind alle Gegner dort Elite, gilt die Elite Grenze (allein nur, wenn sie deutlich unter dir sind)
           local allE, anyF = true, false
-          for _, id in ipairs(near) do if IsFoe(id) then anyF = true; if not IsElite(id) then allE = false end end end
+          local nE, nN = 0, 0
+          for _, id in ipairs(near) do if IsFoe(id) then anyF = true; if not IsElite(id) then allE = false; nN = nN + 1 else nE = nE + 1 end end end
           if anyF and allE and mx then EliteMob(mx) end
+          -- 1.5.00011 (A088, rauchrc 00008 The Final Piece): auch wenn nur ein Teil der Dropper Elite ist, aber nicht weniger
+          -- Elite als normale, gilt die Elite Grenze (vorher nur, wenn ALLE Elite waren). Schalter ns.ELITE_FIX
+          if ns.ELITE_FIX ~= false and anyF and not allE and nE > 0 and nE >= nN and mx then EliteMob(mx) end
           local lastN = q.nodes[#q.nodes]
           if lastN and lastN.kind == "O" and lastN.obj == nm then
             local nf = {}
@@ -1113,6 +2166,7 @@ local function BuildQuest(qid, allowed, cont, inLog, prog)
     if hasO and not (type(src0) == "table" and #src0 > 0) then hasO = false end
     if not hasO then
       if ns.dbgNoWhere then ns.dbgNoWhere[qid] = name end
+      ns.bqWhy = "Ziel ohne Daten (Item ohne Fundort)"
       return nil
     end
   end
@@ -1221,19 +2275,85 @@ local function BuildQuest(qid, allowed, cont, inLog, prog)
   local pts, who = {}, nil
   if npc then Spawns(N(npc, "spawns"), allowed, pts, 3); who = N(npc, "name") end
   if #pts == 0 and obj then Spawns(O(obj, "spawns"), allowed, pts, 3); who = O(obj, "name") end
+  -- 1.5.00008 (A079): Abgabe aus der Korrektur (Polestar), wenn Questie keine mit Ort hat
+  if #pts == 0 and ns.DKTurnIn then
+    local g = ns.DKTurnIn(qid)
+    if g and g.map and g.x and not g.innen and (not allowed or allowed[g.map]) then pts[1] = { g.map, g.x, g.y }; who = g.name end
+  end
   local p = pts[1]
-  if not p then return nil end
+  if not p then
+    if npc or obj then
+      local p2 = {}
+      if npc then Spawns(N(npc, "spawns"), any, p2, 1) end
+      if #p2 == 0 and obj then Spawns(O(obj, "spawns"), any, p2, 1) end
+      ns.bqWhy = (#p2 == 0) and (obj and not npc and "Abgabe ohne Ort (Objekt ohne Spawn)" or "Abgabe ohne Ort (ohne Spawn)") or "Abgabe ausserhalb erlaubter Zonen"
+    else ns.bqWhy = "keine Abgabe in den Daten" end
+    return nil
+  end
   local t = Node("T", p[1], p[2], p[3], TURN_SEC, { who = who or "?", npc = npc })
   if t then t.dur = t.dur + V11.PlaceExtra(t) end
-  if not t then return nil end
+  if not t then ns.bqWhy = World(p[1], p[2], p[3]) and "Abgabe auf anderem Kontinent" or "Abgabe Karte oder Zone fehlt"; return nil end
   q.T = t
   table.insert(q.nodes, t)
+  -- 1.5.00008 (A067 Stufe 2): Drop Schritt. N Kills an den Droppern (1 durch Rate, gekappt), Kill XP zaehlt mit,
+  -- danach Item anklicken (Annehmen am selben Ort). Weiter geht es, sobald das Item in der Tasche ist; kommt es nicht,
+  -- endet der Schritt nach den Kills oder der Zeit (ItemStart.lua) und die Quest bleibt raus (db.dropMiss)
+  if q.dropPend and not q.A then
+    local f = q.dropPend
+    local drops = f.list
+    if ns.DKDroppers then drops = (ns.DKDroppers(qid, f.item, drops)) or drops end
+    drops = PickDroppers(drops, allowed, q.ql, 6)
+    local dpts, dnpcs = {}, {}
+    for k, npc in ipairs(drops or {}) do
+      if k > 6 then break end
+      if IsFoe(npc) then
+        local n0 = #dpts
+        Spawns(N(npc, "spawns"), allowed, dpts, 40)
+        if #dpts > n0 then dnpcs[#dnpcs + 1] = npc end
+      end
+    end
+    if #dpts == 0 then ns.bqWhy = "Item Start Drop ohne Ort"; return nil end
+    local nN = math.min(ns.ITEM_START.N_MAX or 15, math.ceil(1 / (f.rate or 0.1)))
+    local iname = (ns.Api.GetItemInfo and ns.Api.GetItemInfo(f.item)) or I(f.item, "name") or TR"Gegenstand"
+    if not Obj(iname, dpts, nN, killSec, true, dnpcs) then return nil end
+    -- 1.5.00126 (A567 3, rauchrc 00125 Realitaet: Owatanka Level 24 als Drop Schritt mit L21.4, auf 00123 Lakota'mani 22 mit
+    -- L18.9): das Level der Dropper zaehlt wie ein Kill Ziel (q.mobMax), damit gilt die Grenze plus 2 auch hier
+    if ns.ITEM_START.DROP_MOBMAX ~= false then
+      local lvD = 0
+      for _, npc in ipairs(dnpcs) do
+        local lvn = tonumber(N(npc, "maxLevel")) or tonumber(N(npc, "minLevel"))
+        if lvn and lvn > 0 and lvn < 100 and lvn > lvD then lvD = lvn end
+      end
+      if lvD > (q.mobMax or 0) then q.mobMax = lvD end
+      q._dropLv = lvD > 0 and lvD or nil
+    end
+    -- 1.5.00012 (A101 2, p219 00011: Die Schaerpe mit Monogramm von Mok'rash 1493, Die runenverzierte Rolle von 5797):
+    -- Start Item vom Elite Gegner: Elite Grenze wie bei Zielen (mindestens so viele Elite wie normale Dropper)
+    if ns.ELITE_FIX ~= false then
+      local nE, nN2, lvE = 0, 0, 0
+      for _, npc in ipairs(dnpcs) do
+        local lvn = tonumber(N(npc, "maxLevel")) or tonumber(N(npc, "minLevel"))
+        if IsElite(npc) or V11.NamedElite(npc, 1) then nE = nE + 1; if lvn and lvn > lvE then lvE = lvn end else nN2 = nN2 + 1 end
+      end
+      if nE > 0 and nE >= nN2 then EliteMob(lvE > 0 and lvE or ((q.ql or 1) + 1)) end
+    end
+    local dn = table.remove(q.nodes)
+    dn.startDrop, dn.item, dn.guess, dn.dropN = true, f.item, true, nN
+    -- 1.5.00126 (Pruef Sim 00126 Lakota'mani 22 mit L19.46): Gegner Level am Drop Ziel fuer die Pruefung beim Ankommen
+    -- (act.foe, mit deinem echten Level). Bist du hinter dem Plan, wartet der Schritt wie bei normalen Kill Zielen
+    if q._dropLv and not dn.mobL then dn.mobL = q._dropLv end
+    table.insert(q.nodes, 1, dn)
+    local a = Node("A", dn.map, dn.x, dn.y, ACC_SEC, { who = (TR"%s anklicken"):format(iname), startItem = f.item, startArt = "drop" })
+    if not a then ns.bqWhy = "Item Start, Annehmen Punkt fehlt"; return nil end
+    q.A, q.dropNode = a, dn
+    table.insert(q.nodes, 2, a)
+  end
   if q.bagIt and not q.A then
     local ref = q.nodes[1]
     local iname = ns.Api.GetItemInfo and ns.Api.GetItemInfo(q.bagIt)
     local a = ref and Node("A", ref.map, ref.x, ref.y, ACC_SEC,
       { who = (TR"%s in deiner Tasche (anklicken)"):format(iname or TR"Gegenstand"), bagItem = q.bagIt })
-    if not a then return nil end
+    if not a then ns.bqWhy = "Item Start, Annehmen Punkt fehlt"; return nil end
     q.A = a
     table.insert(q.nodes, 1, a)
   end
@@ -1248,6 +2368,7 @@ local function BuildQuest(qid, allowed, cont, inLog, prog)
   q.preGroup = type(preG) == "table" and preG or nil
   local ex = Q(qid, "exclusiveTo")
   q.excl = type(ex) == "table" and ex or nil
+  if V11.ZUVERL and V11.Zuverl then V11.Zuverl(q, qid) end
   return q
 end
 
@@ -1371,7 +2492,7 @@ end
 -- dann fuer die Planung einen festen Zuschlag je Reise dazu (V11.flyPenY, aus ns.FLOW.flyPen in Sekunden): mit vielen
 -- Flugpunkten waren weite Wege so billig, dass die Einfuege Regel Annehmen, Ziele und Abgeben weit auseinander legte und
 -- hin und her flog. Die angezeigten Zeiten (DRaw) bleiben echt
-local function DRaw(a, b)
+function V11.DRaw0(a, b)
   V11.dfly = false
   if b.hearth then return 0 end -- Ruhestein: Zeit steckt in der Dauer
   if a.cont and b.cont and a.cont ~= b.cont then
@@ -1395,18 +2516,62 @@ local function DRaw(a, b)
   end
   return d
 end
+-- 1.5.00029 (Review R 1.1 Punkt 1): Abstand je Knoten Paar merken, fuer die Dauer einer Rechnung (V11.DCacheReset bei
+-- jedem Optimize Start). Schluessel sind die Knoten selbst; aendert ein Knoten seine Lage (wx, wy), gilt der Eintrag nicht
+V11.DC, V11.DS, V11.DF = {}, {}, {}
+function V11.DCacheReset() V11.DC, V11.DS, V11.DF = {}, {}, {} end
+-- 1.5.00030 (T.5, A238 Paket 3): Zaehler je Rechnung, Zeile RECHNEN "Zaehler" am Ende (fuer den Sim Fund RECHNEN_ZU_VIEL)
+V11.Z = { try = 0, ins = 0, dcalc = 0, dhit = 0, thr = 0 }
+local function DRaw(a, b)
+  if b.hearth then V11.dfly = false; return 0 end
+  local DC, DS, DF = V11.DC, V11.DS, V11.DF
+  local ca, sa = DC[a], DS[a]
+  local sig = (b.wx or 0) + (b.wy or 0) * 1.000003 + (a.wx or 0) * 1.7 + (a.wy or 0) * 2.3
+  if ca then
+    local v = ca[b]
+    if v and sa[b] == sig then V11.dfly = DF[a][b] or false; V11.Z.dhit = V11.Z.dhit + 1; return v end
+  else
+    ca, sa = {}, {}; DC[a], DS[a], DF[a] = ca, sa, {}
+  end
+  local v = V11.DRaw0(a, b)
+  V11.Z.dcalc = V11.Z.dcalc + 1
+  ca[b], sa[b] = v, sig
+  DF[a][b] = V11.dfly or nil
+  return v
+end
+-- 1.5.00068 (A426 1, start_pruef 00066 ROT Teldrassil 6 von 8): in der Startgebiet Phase a) (drin, noch machbare Quests)
+-- kostet jeder Weg von draussen wieder in die Flaeche V11.START_FL_REIN_Y Yards extra (nur fuer die Reihenfolge, nicht fuer
+-- angezeigte Zeiten). Vorher legte die Route Abgaben draussen (Dolanaar Lieferung, Krone der Erde) in die Mitte und kam dann
+-- fuer die Iverron Kette zurueck nach Shadowglen. Jetzt kommt draussen zuletzt. V11._flRein setzt nur die Startgebiet Regel
 local function D(a, b)
   if b.hearth then return 0 end
   local d = DRaw(a, b)
+  local fr = V11._flRein
+  if fr and a.map and b.map and a.x and b.x and not fr.f(a.map, a.x, a.y) and fr.f(b.map, b.x, b.y) then d = d + fr.y end
   return d + Pen(a, b) + (V11.dfly and (V11.flyPenY or 0) or 0)
 end
 
 -- Zeit der ganzen Route (Laufen plus Arbeit), raw: ohne Zonenstrafe
+-- 1.5.00053 (A409, S 14:40 wichtigste Regel: zu oft fuer 1 bis 2 Quests zurueck in den Hub, fuehlt sich nach Laufen an):
+-- Hub Buendeln. Jeder neue Besuch an einem Questgeber (Annehmen oder Abgeben, nicht direkt nach einem anderen Annehmen oder
+-- Abgeben im Umkreis V11.HUB_BUENDELN_YD) kostet in der Rechnung V11.HUB_BUENDELN Sekunden extra. Nur fuer die Entscheidungen
+-- (Einbauen, Zusammenlegen), nicht fuer die angezeigte Zeit (raw). 0 = aus wie bis 00052. S erlaubt bis 15 Prozent mehr Zeit
+V11.HUB_BUENDELN = 0     -- 1.5.00066 (A422 5, K: RAUS): 300 s (00059) brachte nichts (6,8 zu 6,7 Besuche je Std) und kostete 0,48 Std. Standard wie 00058
+V11.HUB_BUENDELN_YD = 90
 local function TotalTime(route, start, speed, raw)
   local t, prev = 0, start
   local dist = raw and DRaw or D
+  local hb = (not raw) and (V11.HUB_BUENDELN or 0) or 0
+  local hyd = V11.HUB_BUENDELN_YD or 90
+  local pAT = false
   for _, n in ipairs(route) do
-    t = t + dist(prev, n) / speed + n.dur
+    local d = dist(prev, n)
+    t = t + d / speed + n.dur
+    if hb > 0 then
+      local at = (n.kind == "A" or n.kind == "T")
+      if at and not (pAT and d <= hyd) then t = t + hb end
+      pAT = at
+    end
     prev = n
   end
   return t
@@ -1494,6 +2659,11 @@ local function CoRun(fn, onErr, gen)
       calc.cpu = calc.cpu + d
       calc.frames = calc.frames + 1
       if d > calc.max then calc.max = d end
+      -- 1.5.00029 (Review R 2.9): Lebenszeichen nach Rechen Stuecken, nicht nach Zeit. In der Sim steht die Spielzeit
+      -- waehrend einer langen Rechnung, dann kam die Zeile "Rechnet noch" (Wachhund, GetTime) nie
+      if ns.TestLog and calc.frames % (ns.CALC_LEBEN_BILDER or 2000) == 0 then
+        ns.TestLog("RECHNEN", ("Rechnet noch (Lebenszeichen): %d Stuecke, CPU %d ms, %s"):format(calc.frames, math.floor(calc.cpu + 0.5), V11.StageText()))
+      end
     end
     if site and ns.coPerf then
       local d = debugprofilestop() - coFrame
@@ -1697,6 +2867,7 @@ function ns.GcSpread()
   C_Timer.After(G.EVERY or 0.5, Step)
 end
 function ns.Optimize(targetLevel, done, opts)
+  V11.zvN = 0
   opts = opts or {}
   -- Sicherheit: haengt eine Rechnung laenger als 5 Minuten, gilt sie als tot
   -- 1.4zzt (M59, S Tempel Rechnung endet nicht): vorher galt jede Rechnung nach 5 Minuten als tot, auch wenn sie noch
@@ -1713,6 +2884,11 @@ function ns.Optimize(targetLevel, done, opts)
     busy = false
   end
   if busy then Report(TR"rechnet schon ..."); return end
+  -- 1.5.00028 (A203): Questen beendet: kein Quest Plan und kein Nachholen
+  if ns.QuestsOff and ns.QuestsOff() and (opts.sim or opts.rest) then
+    if opts.sim and done then pcall(done, nil) end   -- 1.5.00029 (Review D1.3): Plan wartet nicht 40 s
+    return
+  end
   if not ns.QDBAccess then return end
   QDB, ZDB, QLib, QPlayer = ns.QDBAccess()
   if not QDB then Report(TR"Questie Daten sind noch nicht geladen, bitte kurz warten."); return end
@@ -1762,7 +2938,7 @@ function ns.Optimize(targetLevel, done, opts)
     local sp = (ns.PlanSpeed and ns.PlanSpeed() or ns.speed or 7)
     local F = ns.FLOW or {}
     ZPEN = sec * sp * (F.zpen or 1)
-    CPEN = ZPEN * (L0 < 12 and 3 or 2) * (F.cpen or 1)
+    CPEN = ZPEN * (L0 < 12 and 3 or 2) * (F.cpen or 1) * (V11.ABVal("cpenF", L0) or 1)
     -- 1.4zzf (M38/M11): Zuschlag je Reise in der Planung (Sekunden). 1.4zzg (Pr BER 17:35: 45 und 90 helfen nicht): Standard 0
     V11.flyPenY = (tonumber(F.flyPen) or 0) * sp
   end
@@ -1770,7 +2946,7 @@ function ns.Optimize(targetLevel, done, opts)
   if targetLevel > L0 + 10 and not (opts and opts.full) then targetLevel = L0 + 10 end
   local xpNeed = (ns.xpTotal[targetLevel] or xp0) - xp0
   -- Modus "alle Quests": jede machbare Quest mitnehmen, keine XP Grenze
-  local CAP = (opts.all or opts.gold or opts.logOnly or opts.endInn or opts.rep or opts.gearQ) and math.huge or xpNeed * (opts.capF or 1.15)
+  local CAP = (opts.all or opts.gold or opts.logOnly or opts.endInn or opts.rep or opts.gearQ or ns.FOLGE) and math.huge or xpNeed * (opts.capF or 1.15)
   local speed = (ns.PlanSpeed and ns.PlanSpeed() or ns.speed or 7)
   SPEED = speed
   GRID = not (ns.db and ns.db.gridDist == false)
@@ -1797,12 +2973,29 @@ function ns.Optimize(targetLevel, done, opts)
   -- Alles: jede Zone deiner Fraktion bis zum Ziel Level, auch alte Zonen und die Startgebiete der anderen Voelker
   -- wide: alle Zonen deiner Fraktion bis zum Ziel Level, aber ohne die Startgebiete der anderen Voelker
   -- Startgebiete der anderen Voelker (bei Alles) erst ab Level 10, vorher bleibt man im eigenen
+  -- 1.5.00011 (vexp2, A097 1: minus 1.1 Std bis 60): zweite Zone im Start Band. Nachbar Zonen deiner Fraktion, deren
+  -- Level Band zu dir passt (min bis Level+2, max ab Level), sind auch erlaubt. Keine fremden Start Gebiete. ns.EXP2
+  if ns.EXP2 and (ns.EXP2.ZONE2 or 0) >= 1 and not (opts.scope == "all" or opts.scope == "wide") and not opts.gold then
+    local n2 = 0
+    for ui, z in ns.P(ns.zones or {}) do
+      if not allowed[ui] and (z.min or 0) > 1 and (z.min or 0) <= L0 + 2 and (z.max or 0) >= L0 and not (ns.EnemyZone and ns.EnemyZone(ui)) then
+        -- 1.5.00041s (A383 Sky Probe: Skyborne mit Level 5 nach Teldrassil gebunden): Nachbar Zonen nur auf dem eigenen Kontinent
+        local zc = World(ui, 0.5, 0.5)
+        if zc == nil or zc == start.cont then allowed[ui] = true; n2 = n2 + 1 end
+      end
+    end
+    ns.EXP2.n2 = n2
+  end
   if opts.scope == "all" or opts.scope == "wide" then
     local inPlan = {}
     for _, sg in ipairs(ns.plan or {}) do inPlan[sg[1]] = true end
-    for ui, z in pairs(ns.zones or {}) do
+    for ui, z in ns.P(ns.zones or {}) do
       local foreignStart = (z.min or 0) <= 1 and not inPlan[ui]
       local ok = not foreignStart or (opts.scope == "all" and L0 >= 10)
+      -- 1.5.00051 (A407 2): fremde Startgebiete bei Alles nur, solange du unter ihrem Level Ende bist (Mulgore 12: Orc mit
+      -- L13 machte dort graue Start Quests mit 25 bis 45 XP), Zephras nie (nur Skyborne). V11.FREMD_START_BIS = false: wie bisher
+      if foreignStart and ok and V11.FREMD_START_BIS and L0 >= (z.max or 12) then ok = false end
+      if ok and ns.ZephrasFremd and ns.ZephrasFremd(ui) then ok = false end
       if ok and (z.min or 0) < targetLevel and not (ns.EnemyZone and ns.EnemyZone(ui)) then allowed[ui] = true end
     end
   end
@@ -1810,12 +3003,16 @@ function ns.Optimize(targetLevel, done, opts)
   if opts.gold then
     -- auf 60 alle Zonen fuer Maximallevel, vorher die Zonen fuer dein Level
     if L0 >= 58 then
-      for ui, z in pairs(ns.zones or {}) do if (z.max or 0) >= 54 then allowed[ui] = true end end
+      for ui, z in ns.P(ns.zones or {}) do if (z.max or 0) >= 54 then allowed[ui] = true end end
     else
-      for ui, z in pairs(ns.zones or {}) do if (z.min or 0) <= L0 and (z.max or 0) >= L0 - 4 then allowed[ui] = true end end
+      for ui, z in ns.P(ns.zones or {}) do if (z.min or 0) <= L0 and (z.max or 0) >= L0 - 4 then allowed[ui] = true end end
     end
   end
-  for city, parent in pairs(ns.cityParent or {}) do if allowed[parent] then allowed[city] = true end end
+  -- 1.5.00051 (A407 2): Zephras auch aus Plan und Nachbar Zonen raus (ausser du stehst schon dort)
+  if ns.ZephrasFremd then for ui in pairs(allowed) do if ui ~= pmap0 and ns.ZephrasFremd(ui) then allowed[ui] = nil end end end
+  -- 1.5.00088 (A458, S 14:38): Brachland vor Silberwald, Funktion in Route.lua (kein neuer local hier, 200er Grenze)
+  if ns.BrachlandSperre then ns.BrachlandSperre(allowed, L0, pmap0, mapID) end
+  for city, parent in ns.P(ns.cityParent or {}) do if allowed[parent] then allowed[city] = true end end
   if ns.cityParent and ns.cityParent[mapID] and not awayStart then allowed[ns.cityParent[mapID]] = true end
 
   -- Grinden erlaubt? (Einstellung "Grinden, wenn es schneller geht")
@@ -1825,8 +3022,9 @@ function ns.Optimize(targetLevel, done, opts)
   local fillGap = opts.fillGap and not (opts.gold or opts.rep or opts.logOnly or opts.gearQ or opts.endInn)
   -- Grinden ist nur der Notfall (auf Forever gibt es mehr Quests): reichen die Quests nicht, kommen erst tiefere
   -- gruene Quests dazu (bis 7 unter dir), dann hoechstens 30 Min am Stueck grinden, der Rest wird ein Dungeon Hinweis
-  local qlDown0 = opts.gold and 6 or opts.qlDown or 5
-  local emDown = (not (opts.gold or opts.rep or opts.logOnly or opts.gearQ or opts.all) and qlDown0 < 7) and 2 or 0
+  -- 1.5.00021 (A152 E21): ns.EXP_QLDOWN = n laesst gruene Quests frueher weg (nur Experimente, ohne Wert wie bisher)
+  local qlDown0 = opts.gold and 6 or ns.EXP_QLDOWN or opts.qlDown or 5
+  local emDown = (not (opts.gold or opts.rep or opts.logOnly or opts.gearQ or opts.all or ns.FOLGE) and qlDown0 < 7) and 2 or 0
   local emergency = false
   -- Gold und Ruf: der Wert einer Quest ist kein XP, die Kill XP bleiben dort beim Abgeben
   local xpNoKill = (opts.gold or opts.rep) and true or false
@@ -1843,7 +3041,7 @@ function ns.Optimize(targetLevel, done, opts)
   -- Speed Leveling: Grind Spots der Zonen schon mal analysieren lassen
   -- 1.1 (P38): nicht mehr alle Gebiete im ersten Bild, sondern in Phase1 je Gebiet mit Tick
   local grindTodo = {}
-  if (opts.speed or (fillGap and grindOK)) and ns.GrindList then for ui in pairs(allowed) do grindTodo[#grindTodo + 1] = ui end end
+  if (opts.speed or (fillGap and grindOK)) and ns.GrindList then for ui in ns.P(allowed) do grindTodo[#grindTodo + 1] = ui end end
   busy = true
   -- eigene Generation auch im selben Bild (Abbruch und Neustart gleichzeitig): kleiner Zaehler dazu
   ns.calcGen = (ns.calcGen or 0) + 1
@@ -1853,19 +3051,30 @@ function ns.Optimize(targetLevel, done, opts)
   -- 20.3z (P11): Mini Fenster zeigt die Sanduhr gleich beim Start
   if not opts.sim and ns.RefreshHud and C_Timer then C_Timer.After(0, function() pcall(ns.RefreshHud) end) end
   calc.t0, calc.cpu, calc.frames, calc.max = busyAt, 0, 0, 0
+  ns.calcT0 = busyAt
+  V11.DCacheReset()   -- 1.5.00029: Abstands Speicher je Rechnung (Tempo, Zonen Strafe, Gelaende koennen sich geaendert haben)
+  V11.Z = { try = 0, ins = 0, dcalc = 0, dhit = 0, thr = 0 }
   -- 19.31 (Hardcore Hänger, Prüfer V1 b): Wachhund. Kommt 60 s lang kein Rechen Stück mehr und die Rechnung ist nicht
   -- fertig, hängt sie: Zeile FEHLER mit Phase ins Test Log und "rechnet schon" lösen, damit neu gerechnet werden kann.
   -- Wartet die Rechnung nur (jedes Bild ein Stück), zählt das als Fortschritt
   local myBusy = busyAt
   coLastT = busyAt
+  local lebtT = busyAt
   local function Wachhund()
     if not busy or busyAt ~= myBusy then return end
     local now = GetTime and GetTime() or 0
+    -- 1.5.00027 (A196): lange Rechnung, alle 60 s eine Zeile, damit man sieht wo sie steht (und der Sim Wachhund nicht abbricht)
+    if ns.TestLog and now - lebtT >= 60 then
+      lebtT = now
+      ns.TestLog("RECHNEN", ("Rechnet noch (%s): %d s, %s, Bilder %d, CPU %d ms, Budget %d ms, Level %d bis %d"):format(
+        sim and "Plan" or "Route", math.floor(now - myBusy), V11.StageText(), calc.frames, math.floor(calc.cpu + 0.5), ns.CalcMs(), L0 or 0, targetLevel or 0))
+    end
     -- 1.4zzs (M59): rechnet weiter (Stuecke laufen), kommt aber seit STALL_S nicht vom Fleck (gleiche Phase, gleiches Stueck):
     -- abbrechen statt ewig rechnen. Die alte Route bleibt, Hinweis im Chat
     local st = V11.stage
     if st.gen == myBusy and st.progT and now - st.progT > V11.STALL_S and now - coLastT <= 60 then
       busy = false
+      V11.DCacheReset()
       busyAt = (busyAt or 0) + 0.001
       local info = ("Wachhund: Rechnung kommt seit %d s nicht weiter (%s), abgebrochen, Bilder %d, Level %d bis %d"):format(
         math.floor(now - st.progT), V11.StageText(), calc.frames, L0 or 0, targetLevel or 0)
@@ -1877,6 +3086,7 @@ function ns.Optimize(targetLevel, done, opts)
     end
     if now - coLastT > 60 then
       busy = false
+      V11.DCacheReset()
       local KA = ns.Karte
       local info = ("Wachhund: Rechnung %d s ohne Fortschritt, Phase Zeile %s, %s, Bilder %d, Karte %s, wartet auf %s, Level %d bis %d"):format(
         math.floor(now - myBusy), tostring(coPhase or "?"), V11.StageText(), calc.frames, (KA and KA.Preparing and KA.Preparing()) and "bereitet vor" or "fertig",
@@ -1890,19 +3100,38 @@ function ns.Optimize(targetLevel, done, opts)
   C_Timer.After(15, Wachhund)
   -- 18.2: wenn die Rechnung fertig ist, einmal ins Test Log: echte Sekunden, reine Rechenzeit, Bilder, Budget, Level
   local done0, logged = done, false
+  local flFilterA = nil   -- 1.5.00060 (A416): Startgebiet Regel a) hat in dieser Rechnung gefiltert
+  local flRest = nil     -- 1.5.00069b: Startgebiet Phase a) in DIESER Rechnung (InFl), fuer StartFirst (V11._flRein ist global und wird von anderen Rechnungen dazwischen zurueckgesetzt)
+  local flWeg = 0         -- 1.5.00064: so viele Quests hat die Startgebiet Regel in dieser Rechnung weggenommen
   done = function(...)
+    if ns.calcT0 == myBusy then ns.calcT0 = nil end
+    -- 1.5.00060 (A416, Skyborne 00058 noroute bei L4,2: "1 drin, 1 machbar", Route 0 Schritte): bringt die Flaeche nichts
+    -- mehr, gilt das Startgebiet als fertig. Die naechste Rechnung (Wache, etwa 30 s) nimmt dann die Quests draussen
+    local r1 = ...
+    if flFilterA and not sim and type(r1) == "table" and type(r1.steps) == "table" and #r1.steps == 0 then
+      flFilterA.st.raus = true
+      if ns.TestLog then ns.TestLog("RECHNEN", ("Startgebiet Flaeche (%s): drin nichts mehr machbar (Route leer), gilt als fertig, kein Zurueck"):format(flFilterA.key or "?")) end
+      -- 1.5.00077 (00076 Dun Morogh 954013 noroute): die leere Route lief als fertiger Abschnitt weiter, das Neu Rechnen danach
+      -- wurde als "vor 10 s schon neu gerechnet" ausgelassen. Jetzt gleich einmal den Abschnitt neu ab hier (ohne Sperre)
+      if C_Timer and ns.AutoOpt then C_Timer.After(2, function() pcall(ns.AutoOpt, "section") end) end
+    end
+    V11.DCacheReset()   -- 1.5.00029 (Review D1.1): Abstands Speicher nach der Rechnung freigeben
     if not logged and ns.TestLog then
       logged = true
       local kind = sim and "Plan" or ((opts.gold or opts.rep or opts.logOnly or opts.gearQ or opts.endInn) and "Extra" or "Route")
       ns.TestLog("RECHNEN", ("Rechenzeit %s: %.1f s, CPU %d ms in %d Bildern (max %d ms), Budget %d ms, Level %d bis %d, %s"):format(
         kind, (GetTime and GetTime() or 0) - calc.t0, math.floor(calc.cpu + 0.5), calc.frames, math.floor(calc.max + 0.5), ns.CalcMs(),
         L0, targetLevel, (ns.db and ns.db.slowPC) and "schwacher PC" or "normal"))
+      local Z = V11.Z
+      ns.TestLog("RECHNEN", ("Zaehler %s: TryAdd %d, InsertQuest %d, Abstaende gerechnet %d, aus Speicher %d, Grenzwert gesenkt %d, Level %d bis %d"):format(
+        kind, Z.try, Z.ins, Z.dcalc, Z.dhit, Z.thr, L0 or 0, targetLevel or 0))
     end
     if done0 then return done0(...) end
   end
   -- Fehler in einer Phase: nicht fuer immer "rechnet schon" bleiben
   local function Fail(err)
     busy = false
+    V11.DCacheReset()
     Report(TR"Fehler beim Rechnen: " .. tostring(err))
     if ns.TestLog then ns.TestLog("FEHLER", "Optimierer: " .. tostring(err)) end
     if sim and done then pcall(done, nil) end
@@ -1925,20 +3154,27 @@ function ns.Optimize(targetLevel, done, opts)
   local twins = ns.db and ns.db.questTwin
   if twins and next(twins) then
     local c2 = {}
-    for k, v in pairs(complete) do c2[k] = v end
-    for y, x in pairs(twins) do if complete[x] and SameObjs(y, x) and not (ns.OptChainLinked and ns.OptChainLinked(y, x)) then c2[y] = true end end
+    for k, v in ns.P(complete) do c2[k] = v end
+    for y, x in ns.P(twins) do if complete[x] and SameObjs(y, x) and not (ns.OptChainLinked and ns.OptChainLinked(y, x)) then c2[y] = true end end
     complete = c2
   end
   local realDone = complete
   local inLog = (QPlayer and QPlayer.currentQuestlog) or {}
   if not sim and ns.ReadLog then ns.ReadLog() end
+  -- 1.5.00030 (A239 1485): eben angenommene Quest kennt Questie erst einige Sekunden spaeter, das echte Questlog schon
+  if not sim and (V11.FRUEH ~= false and not ns.FRUEH_AUS) and ns.logProgress and next(ns.logProgress) then
+    local m = {}
+    for k, v in ns.P(inLog) do m[k] = v end
+    for k in ns.P(ns.logProgress) do if m[k] == nil then m[k] = true end end
+    inLog = m
+  end
   local logProg = ns.logProgress or {}
   -- Gruppe (du leitest, andere laufen mit): ihr Stand zaehlt mit
   local giQ = not sim and ns.GroupPlanInfo and ns.GroupPlanInfo() or nil
   if giQ and ns.ObjFind and ns.ObjName then
     -- ein Ziel ist erst erledigt, wenn alle, die die Quest haben, es erledigt haben (sonst fehlt den anderen der Halt)
     local merged = {}
-    for qid, lp in pairs(logProg) do
+    for qid, lp in ns.P(logProg) do
       local out = lp
       for _, m in ipairs(giQ.members) do
         local mq = m.log and m.log[qid]
@@ -1967,11 +3203,31 @@ function ns.Optimize(targetLevel, done, opts)
   if sim then
     -- Fahrplan: was in frueheren Abschnitten geplant ist, gilt als erledigt; angenommen und noch offen = im Log
     local real = complete
+    -- 1.5.00122 (A553 3, S Test 16:53: Szenarien M11, M38, M41, M39 auf dem L60 Char "keine Route", 0 Quests): ein Test Szenario
+    -- (sim.nurSzenario) nimmt nur seine eigenen erledigten Quests, nicht die echten des Charakters (der L60 hat dort alles gemacht)
+    if sim.nurSzenario then complete = setmetatable({}, { __index = function(_, k) return sim.done[k] end, __pairs = function() return next, sim.done, nil end })
+    else
     complete = setmetatable({}, { __index = function(_, k) return sim.done[k] or real[k] end, __pairs = function() return next, sim.done, nil end })
+    end
     inLog = sim.log or {}
     -- 1.4zzd (P206, Pr WUNSCH 1): fertige Quests im Szenario Log (abgabebereit), { [qid] = { complete = true, objs = {} } }
     logProg = sim.prog or {}
   end
+  V11.logN = 0
+  for _ in ns.P(inLog) do V11.logN = V11.logN + 1 end
+  -- 1.5.00119: Sperre fuer Quests, die wegen Questlog voll rausflogen. Wieder Platz im echten Log: Sperre weg
+  -- 1.5.00120: als Feld V11.lvs statt eigenem local (Phase1 hatte damit mehr als 60 upvalues, LuaJIT Ladefehler in 00119)
+  local logVollSperre = {}
+  if V11.LOG_VOLL_SPERRE and ns.db and ns.db.logVollSperre then
+    local nReal = 0
+    for _ in ns.P(ns.logProgress or {}) do nReal = nReal + 1 end
+    if ns.LogMax and nReal < ns.LogMax() then
+      ns.db.logVollSperre = nil
+    else
+      logVollSperre = ns.db.logVollSperre
+    end
+  end
+  V11.lvs = logVollSperre
   local _, _, classID = UnitClass("player")
   local _, _, raceID = UnitRace("player")
   local customRace = raceID ~= nil and raceID > 8
@@ -1979,7 +3235,7 @@ function ns.Optimize(targetLevel, done, opts)
   -- von dir eingeplante Quests (zb Upgrade aus der Ausruestung): kommen in die normale Route, ersetzen sie nicht
   local forced = {}
   if not (opts.gold or opts.rep or opts.logOnly or opts.gearQ) and ns.db and ns.db.forceQ then
-    for qid in pairs(ns.db.forceQ) do
+    for qid in ns.P(ns.db.forceQ) do
       -- nur wirklich erledigte Quests austragen, nicht die in einem frueheren Fahrplan Abschnitt geplanten
       if realDone[qid] then ns.db.forceQ[qid] = nil elseif not complete[qid] then forced[qid] = true end
     end
@@ -1987,10 +3243,10 @@ function ns.Optimize(targetLevel, done, opts)
   -- 1.3zd (P112, Pr 03:15): ausserhalb der Route angenommen (solange im Log) und Quests aus einem Item in der Tasche
   -- kommen sicher in die Route, samt Kette (Folgequests haben dann ihre Vorquest in der Auswahl)
   if not (opts.gold or opts.rep or opts.logOnly or opts.gearQ) then
-    for qid in pairs(ns.offRouteQ or {}) do
+    for qid in ns.P(ns.offRouteQ or {}) do
       if inLog[qid] and not complete[qid] then forced[qid] = true else ns.offRouteQ[qid] = nil end
     end
-    for qid in pairs(ns.bagStartQ or {}) do
+    for qid in ns.P(ns.bagStartQ or {}) do
       if not complete[qid] and not realDone[qid] and not inLog[qid] then forced[qid] = true end
     end
   end
@@ -2000,7 +3256,9 @@ function ns.Optimize(targetLevel, done, opts)
   local ids = {}
   local lib = LibQuestieDB
   local all = lib and lib.Quest and lib.Quest.GetAllIds and lib.Quest.GetAllIds()
-  if type(all) == "table" then ids = all else for id in pairs(QDB.QuestPointers or {}) do ids[#ids + 1] = id end end
+  if type(all) == "table" then ids = all else for id in ns.P(QDB.QuestPointers or {}) do ids[#ids + 1] = id end end
+  if ns.ITEM_START and not ns.itemStartSrc then pcall(V11.ItemStartScan, ids) end
+  ns.dropCandN = 0
   -- Ruf farmen: nur Quests mit Ruf fuer diese Fraktion, in allen Zonen
   local repOf = {}
   if opts.rep then
@@ -2009,17 +3267,29 @@ function ns.Optimize(targetLevel, done, opts)
   -- Questlog Route: nur die Quests aus dem Log (wahlweise nur eine Zone)
   if opts.logOnly then
     ids = {}
-    for qid in pairs(inLog) do
+    for qid in ns.P(inLog) do
       local p = logProg[qid]
       local want = (not opts.zone or (p and p.zone == opts.zone)) and (not opts.qids or opts.qids[qid])
       if want then table.insert(ids, qid) end
     end
     allowed = setmetatable({}, { __index = function() return true end })
   end
+  -- 1.5.00089 (A471 Folge Modus): nur die Quests der festen Reihenfolge, in allen Zonen
+  if ns.FOLGE and not (opts.logOnly or opts.gearQ or opts.rep or opts.gold or opts.endInn) then
+    local want = V11.FolgeQids(complete, inLog)
+    if want then
+      local nids = {}
+      for _, qid in ipairs(ids) do if want[qid] then nids[#nids + 1] = qid end end
+      ids = nids
+      -- 1.5.00092 (A481 Eigen Seed Test 02:11): Zonen NICHT mehr alle frei. Mit allen Zonen holte Folge in Elwynn bei L5.7
+      -- "Brocken Eberfleisch" (Pastete fuer Billy) per Schiff im Brachland und in Westfall (ca 55 Min verloren). Jetzt gelten
+      -- die erlaubten Zonen wie im normalen Plan, die Liste bestimmt nur Quests und Reihenfolge
+    end
+  end
   -- Ausruestung: nur die ausgewaehlten Quests mit Belohnung (plus ihre Vorquests)
   if opts.gearQ then
     ids = {}
-    for qid in pairs(opts.gearQ) do table.insert(ids, qid) end
+    for qid in ns.P(opts.gearQ) do table.insert(ids, qid) end
     allowed = setmetatable({}, { __index = function() return true end })
   end
   local cands = {}
@@ -2045,6 +3315,7 @@ function ns.Optimize(targetLevel, done, opts)
     if curQ and r ~= TR"passt vom Level" then whyQ[curQ] = r end
   end
   ns.optWhy = why; ns.optWhySel = nil; ns.optWhyDet = nil
+  ns.optWhyQ, ns.optIdsAll = whyQ, ids   -- 1.5.00012 (A101 1): fuer V11.AttWhy
   IsHiddenQuest = function(qid)
     -- HIDE_ON_MAP heisst bei Questie nur "nicht auf der Karte zeigen", die Quest gibt es trotzdem
     local h = hiddenAuto[qid]
@@ -2056,7 +3327,7 @@ function ns.Optimize(targetLevel, done, opts)
     local parent = Q(qid, "parentQuest")
     if parent and parent ~= 0 and not inLog[parent] then return TR"Hauptquest fehlt" end
     local excl = Q(qid, "exclusiveTo")
-    if type(excl) == "table" then for _, v in pairs(excl) do if complete[v] or inLog[v] then return TR"andere Variante gemacht" end end end
+    if type(excl) == "table" then for _, v in ns.P(excl) do if complete[v] or inLog[v] then return TR"andere Variante gemacht" end end end
     local skill = Q(qid, "requiredSkill")
     if type(skill) == "table" and skill[1] and QProf and QProf.HasProfessionAndSkillLevel then
       local ok, hasP, hasL = pcall(QProf.HasProfessionAndSkillLevel, QProf, skill)
@@ -2112,6 +3383,21 @@ function ns.Optimize(targetLevel, done, opts)
         end
       end
     end
+    -- 1.5.00055 (S Notiz Teldrassil 22: mit L4,25 aus Shadowglen raus, Waldwebergift Hoehle lag ausserhalb der 250 yd):
+    -- auch Quests bis Level V11.START_RAND_QL, die man im Startgebiet annimmt (Geber im Umkreis keep), geben ihre Ziele
+    -- in den Radius. false = wie bis 00054
+    if V11.START_RAND_QL then
+      for _, q in ipairs(cands) do
+        local a = q.A
+        if (q.ql or 99) > 2 and (q.ql or 99) <= V11.START_RAND_QL and a and a.cont == start.cont and a.wx
+          and math.sqrt((a.wx - cx) ^ 2 + (a.wy - cy) ^ 2) <= keep then
+          for _, nd in ipairs(q.nodes or {}) do
+            local d = nd.cont == start.cont and nd.wx and math.sqrt((nd.wx - cx) ^ 2 + (nd.wy - cy) ^ 2)
+            if d and d <= keepN then ds[#ds + 1] = d end
+          end
+        end
+      end
+    end
     table.sort(ds)
     local r = ds[math.max(1, math.ceil(#ds * 0.85))] or 0
     r = math.min(900, math.max(250, r * 1.3))
@@ -2142,7 +3428,7 @@ function ns.Optimize(targetLevel, done, opts)
       local qid = ids[i]
       curQ = qid
       if seedOn then SeedQuest(qid) end
-      if not complete[qid] and not blocked[qid] and not (ns.OfferNo and ns.OfferNo(qid)) then
+      if not complete[qid] and not blocked[qid] and not (V11.lvs[qid] and not inLog[qid]) and not (ns.OfferNo and ns.OfferNo(qid)) then
         local ok, ql, rl = ns.OptQLvl(qid)
         local repAmt
         if opts.rep then
@@ -2199,8 +3485,12 @@ function ns.Optimize(targetLevel, done, opts)
               end
             end
           end
-          if clsSkip and not forM then skip = true end
-          if skip then Why(TR"anderes Volk, andere Klasse, Dungeon oder wiederholbar") end
+          -- vwhy (A066): Volk und Klasse getrennt (ohne neue locals)
+          if skip then Why(TR"anderes Volk, andere Klasse, Dungeon oder wiederholbar" .. ": Dungeon, Raid, PvP oder wiederholbar")
+          elseif clsSkip and not forM then
+            skip = true
+            Why(TR"anderes Volk, andere Klasse, Dungeon oder wiederholbar" .. ((rc and rc > 0 and classID and not ns.HasBit(rc, classID - 1)) and ": andere Klasse" or ": anderes Volk"))
+          end
           if QDB.IsDoable and not inLog[qid] then
             -- Questie prueft Ruf, Berufe usw.; Vorquests prueft der Optimierer selbst (Ketten zaehlen mit)
             -- (bei der Klassenquest eines Mitlaeufers prueft Questie deine Klasse, das gilt hier nicht)
@@ -2212,7 +3502,8 @@ function ns.Optimize(targetLevel, done, opts)
             -- 1.3f (P85, Pr 02:42: Schlafsack Start 79007 bzw 79008 fiel als "Questie: nicht machbar" raus, die Reihe ist ueber
             -- die Daten Korrektur belegt): bei einem besonderen Ziel (opts.special) gilt fuer die Quests der Kette das Questie Nein nicht
             local spQ = opts.special and opts.gearQ and opts.gearQ[qid]
-            if okD and doable == false and not forM and not customRace and not spQ and not (QRaw(qid, "preQuestSingle") or QRaw(qid, "preQuestGroup")) then skip = true; Why(TR"Questie: nicht machbar") end
+            if okD and doable == false and not forM and not customRace and not spQ and not (QRaw(qid, "preQuestSingle") or QRaw(qid, "preQuestGroup"))
+              and not (ns.DKAttMask and ns.DKAttMask(qid)) then skip = true; Why(TR"Questie: nicht machbar") end
             if not skip and ns.IsEventQuestSkipped and ns.IsEventQuestSkipped(qid) then skip = true; Why(TR"Feiertag") end
             -- auch bei Quests mit Vorquest: was Questie ausblendet, gibt es auf dem Server nicht (Event vorbei,
             -- entfernt, falsche Phase), und erledigte Folgequests heissen, dass diese Quest weg ist
@@ -2232,6 +3523,7 @@ function ns.Optimize(targetLevel, done, opts)
           local elite = not skip and ns.IsEliteQuest and ns.IsEliteQuest(qid)
           if elite and not inLog[qid] and not ns.EliteAllowed() then
             -- Alles: Elite Quests kommen, sobald du sie allein schaffst (deutlich ueber dem Quest Level)
+            -- 1.5.00011 (A088): dazu auch die Elite Grenze der Gegner (eliteL beim Einplanen) pruefen, nicht nur Questlevel plus 6
             if opts.eliteLater and ok and ql and L0 >= ql + ELITE_SOLO then elite = "solo"
             else skip = true; Why(opts.eliteLater and TR"Elite, später allein machbar" or TR"Elite, nur in Gruppe") end
           end
@@ -2245,7 +3537,7 @@ function ns.Optimize(targetLevel, done, opts)
             local q = BuildQuest(qid, forced[qid] and anyAllowed or allowed, reach, (inLog[qid] or (forM and forM.log)) and true or false, (not forM) and logProg[qid] or nil)
             -- 1.3j (P85, K 13:07): Quests eines besonderen Ziels: Questlevel Grenze aus, nur die Gegner zaehlen
             if q and opts.special and opts.gearQ and opts.gearQ[qid] then q.special = true; if opts.minLevel and q.rl > L0 then q.rl = math.max(opts.minLevel, 1) end end
-            if not q then Why(TR"nicht erreichbar oder keine Daten") end
+            if not q then Why(TR"nicht erreichbar oder keine Daten" .. ": " .. (ns.bqWhy or "sonst")) end
             -- 20.3r (Top 20 Haenger, K 00:55): nur bei Alles und nicht angenommen
             -- 20.3s (rauchrc_r Duo Grind Block 485 Min): nicht beim Nachrechnen einer Luecke (Stufe 1 setzt auch all),
             -- dort fehlten die Quests und es wurde gegrindet
@@ -2274,7 +3566,7 @@ function ns.Optimize(targetLevel, done, opts)
               if n1 and here and n1.map == here then q.startQ = true end
             end
             -- Zone kommt laut Plan erst spaeter dran: Quest erst ab dann (Startgebiet und eigene Zone fertig machen)
-            if q and not q.inLog and not q.classQ and not q.forced and not (opts.all or opts.gold or opts.rep or opts.logOnly or opts.gearQ) then
+            if q and not q.inLog and not q.classQ and not q.forced and not (opts.all or opts.gold or opts.rep or opts.logOnly or opts.gearQ or ns.FOLGE) then
               local n1 = q.nodes and q.nodes[1]
               local zm = n1 and n1.map
               local zf = zm and (zoneFrom[zm] or (ns.cityParent and ns.cityParent[zm] and zoneFrom[ns.cityParent[zm]]))
@@ -2289,6 +3581,8 @@ function ns.Optimize(targetLevel, done, opts)
     end
     V11.Stage(myGen, 0, 30, i, #ids)
     if i < #ids then Later(Phase1); return end
+    -- 1.5.00004 (A010, Haenger Seed 805004): gleiche Quest unter mehreren IDs nur einmal einplanen (ns.OptTwinFilter)
+    if ns.OptTwinFilter then pcall(ns.OptTwinFilter, cands, Why) end
     -- Vorquests von Questreihen, die unter dem Level Fenster liegen und noch fehlen: nochmal pruefen
     if not preRound and not (opts.gold or opts.rep or opts.logOnly or opts.gearQ) then
       preRound = true
@@ -2315,7 +3609,303 @@ function ns.Optimize(targetLevel, done, opts)
       end
     end
     ns.optStartArea = nil
+    if not SIMLATE then V11._flRein = nil end   -- 1.5.00068: nur die Startgebiet Phase a) der echten Rechnung setzt es (Spaeter Rechnungen erben es)
     pcall(FindStartArea)
+    -- 1.5.00058 (A413 EILIG, S 18:44: Mulgore 00056 immer noch hin und her ins Startgebiet): Startgebiet als feste Flaeche je
+    -- Volk aus den Spiel Unterzonen (Karte\Forever\Startgebiete.lua, Werkzeug startgebiete_bauen.py, S korrigiert in der Karte).
+    -- a) Bist du in der Flaeche und gibt es dort machbare Quests (ganz in der Flaeche): nur diese (Klassen Quests bleiben).
+    -- b) Warst du einmal draussen: alle Quests mit einem Ort in der Flaeche fallen raus (auch im Log), kein Zurueck.
+    -- Mit Flaeche gelten die alten Kreis Regeln (START_HART, START_FERTIG) nicht. Schalter V11.START_FLAECHE
+    local flAktiv = false
+    do
+      local fz = V11.START_FLAECHE and FWW_STARTGEBIETE and ns.zoneOrder and ns.zoneOrder[1]
+      local FL = fz and FWW_STARTGEBIETE[fz]
+      if FL and type(FL.rows) == "string" and ns.db then
+        flAktiv = true
+        local n = FL.n or 100
+        if not FL._g then
+          local g = {}
+          for y, rr in FL.rows:gmatch("(%d+):([^;]+)") do
+            for a0, b0 in rr:gmatch("(%d+)%-(%d+)") do for x = tonumber(a0), tonumber(b0) do g[tonumber(y) * 1000 + x] = true end end
+          end
+          FL._g = g
+        end
+        local G = FL._g
+        local function InFl(map, x, y) return map == fz and x and y and G[math.floor(y * n) * 1000 + math.floor(x * n)] or false end
+        ns.InStartFlaeche = function(map, x, y) return InFl(map, x, y) end
+        local hier = InFl(start.map, start.x, start.y)
+        ns.db.startFl = ns.db.startFl or {}
+        local st = ns.db.startFl[fz] or {}
+        ns.db.startFl[fz] = st
+        if not SIMLATE then
+          -- 1.5.00076 (A434, FRAGE 10:15): das Verlassen per Ort entscheidet sich erst unten, wenn klar ist, ob drin noch Quests
+          -- machbar sind (kurz draussen beim Abschweifen ist kein Verlassen)
+          if hier then st.drin = true; ns._flOffAcc = nil end
+        end
+        -- 1.5.00059 (A414): ab V11.START_FL_MAXL gilt das Startgebiet als fertig, auch wenn man noch drin steht
+        local draussen = st.raus or (st.drin and not hier) or L0 >= (V11.START_FL_MAXL or 6.5)
+        if not SIMLATE then ns._flL0 = L0 end   -- 1.5.00063: Level der echten Rechnung fuer ns.StartFlGesperrt (Karte Wege)
+        if L0 >= (V11.START_FL_MAXL or 6.5) and not SIMLATE and not st.raus then
+          st.raus = true
+          if ns.TestLog then ns.TestLog("RECHNEN", ("Startgebiet (%s) mit Level %.1f fertig (Schwelle), kein Zurueck"):format(FL.key or "?", L0)) end
+        end
+        local keep, raus, allIn, mach, kette = {}, 0, 0, 0, 0
+        -- 1.5.00080 (A443 2): Quests mit Geber drin und Abgabe draussen (Grenz Abgabe, zb Dolanaar Lieferung) merken. Wird eine
+        -- davon abgegeben und schaltet eine Folge Quest drin frei, ist das Startgebiet noch nicht verlassen (Kette ueber die Grenze)
+        if not SIMLATE then st.grenzQ = st.grenzQ or {} end
+        for _, q in ipairs(cands) do
+          local all, any = q.nodes and #q.nodes > 0, false
+          local gA, gIn = false, false
+          for _, nd in ipairs(q.nodes or {}) do
+            local inn = InFl(nd.map, nd.x, nd.y)
+            if inn then any = true else all = false end
+            if nd.kind == "A" then gA = true; if inn then gIn = true end end
+          end
+          if gA and gIn and not SIMLATE and st.grenzQ then
+            for _, nd in ipairs(q.nodes or {}) do
+              if nd.kind == "T" and not InFl(nd.map, nd.x, nd.y) then st.grenzQ[q.id] = true; break end
+            end
+          end
+          -- 1.5.00066 (A422 2, R Review 1.3): Zugehoerigkeit ueber den Geber statt ueber die Lage jedes Ziels. Steht der
+          -- Geber in der Flaeche, gehoert die Quest ganz zum Startgebiet, sonst gar nicht (auch wenn ein Ziel am Rand liegt).
+          -- Im Log ohne Annehmen Knoten: was beim Annehmen galt (q._flGeber), sonst die alte Lage Regel
+          if V11.START_FL_GEBER then
+            if gA then q._flGeber = gIn; all, any = gIn, gIn
+            elseif q._flGeber ~= nil then all, any = q._flGeber, q._flGeber end
+          end
+          q._flAll, q._flAny = all, any
+          if all and not q.classQ then
+            allIn = allIn + 1
+            local m = q.inLog
+            if not m and (q.rl or 1) <= L0 then
+              m = true
+              for _, p in ipairs(q.preSingle or {}) do if not complete[p] then m = false; break end end
+              if m and type(q.preGroup) == "table" then for _, p in ipairs(q.preGroup) do if not complete[p] then m = false; break end end end
+            end
+            if m then
+              mach = mach + 1
+              if V11.START_FL_KETTE and st.grenzQ and not q.inLog then
+                local vk = false
+                for _, p in ipairs(q.preSingle or {}) do if st.grenzQ[p] and complete[p] then vk = true end end
+                if type(q.preGroup) == "table" then for _, p in ipairs(q.preGroup) do if st.grenzQ[p] and complete[p] then vk = true end end end
+                if vk then kette = kette + 1 end
+              end
+            end
+          end
+        end
+        -- 1.5.00076 (A434, start_pruef 20c_00075 Durotar 954050 und 954078, Mulgore 954037; FRAGE 10:15): bist du draussen und
+        -- drin sind noch Quests machbar (unter V11.START_FL_MAXL), gilt das als kurz draussen (Abschweifen, eine Quest am Rand)
+        -- und nicht als Verlassen: die Route fuehrt zurueck und macht das Startgebiet fertig. Vorher setzte das Addon sofort
+        -- "verlassen" (Durotar 954078 bei L1,1, danach Orgrimmar bei L1,3 und spaeter zurueck zu Gornek). V11.START_FL_STREUNER
+        local streuner = false
+        if not SIMLATE and not hier and st.drin and not st.raus then
+          -- 1.5.00078 (start_pruef basis20_00077: Elwynn 854040, Durotar 854057 und 854078): kurz draussen nur, wenn du draussen
+          -- eine Quest ausserhalb der Route angenommen hast (Abschweifen, ns._flOffAcc). Hat dich die Route selbst raus gefuehrt
+          -- (Abgabe beim Gasthaus der Folgezone), ist das Verlassen, auch wenn drin neue Quests machbar wurden
+          if V11.START_FL_STREUNER and ns._flOffAcc and mach >= 1 and L0 < (V11.START_FL_STREUNER_BIS or 5) then
+            streuner = true
+            if ns.TestLog then ns.TestLog("RECHNEN", ("Startgebiet (%s) kurz draussen mit Level %.1f, drin noch %d machbar: gilt nicht als verlassen"):format(FL.key or "?", L0, mach)) end
+          elseif kette >= 1 and L0 < (V11.START_FL_MAXL or 6.5) then
+            -- 1.5.00080 (A443 2, S Variante c): Grenz Abgabe hat Folge Quests drin freigeschaltet, die werden noch gemacht
+            streuner = true
+            if ns.TestLog then ns.TestLog("RECHNEN", ("Startgebiet (%s) Kette ueber die Grenze mit Level %.1f: %d Folge Quests drin, erst fertig machen, dann verlassen"):format(FL.key or "?", L0, kette)) end
+          else
+            st.raus = true
+            if ns.TestLog then ns.TestLog("RECHNEN", ("Startgebiet verlassen (%s) mit Level %.1f, ab jetzt kein Zurueck"):format(FL.key or "?", L0)) end
+          end
+        end
+        if streuner then draussen = st.raus or L0 >= (V11.START_FL_MAXL or 6.5) end
+        -- 1.5.00063 (A419, start_pruef 00062: raus fuer Quests draussen, spaeter zurueck): ist drin nichts mehr machbar (ab
+        -- V11.START_FL_LEER_AB), gilt das Startgebiet als fertig. Vorher plante die Route dann drinnen und draussen gemischt
+        if hier and not st.raus and mach == 0 and L0 >= (V11.START_FL_LEER_AB or 3) then
+          draussen = true
+          if not SIMLATE then
+            st.raus = true
+            if ns.TestLog then ns.TestLog("RECHNEN", ("Startgebiet Flaeche (%s): drin nichts mehr machbar mit Level %.1f, gilt als fertig, kein Zurueck"):format(FL.key or "?", L0)) end
+          end
+        end
+        if (hier or streuner) and not st.raus and not draussen and mach >= 1 and L0 < (V11.START_FL_MAXL or 6.5) then
+          -- 1.5.00125 (A565, Dauer 00124 dunmorogh MAGE 939636: bei L1 schickte die Route aus dem Startgebiet nach Eisenschmiede
+          -- zum Klassen Geschenk, das galt als Verlassen, die Startgebiet Quests fielen weg und bei L2.17 war die Route leer):
+          -- Klassen Quests bleiben in dieser Phase nur, wenn der Geber in der Flaeche steht oder sie schon im Log sind.
+          -- Die anderen kommen nach dem Startgebiet dran. Schalter V11.START_FL_KLASSE_DRIN
+          for _, q in ipairs(cands) do if q._flAll or (q.classQ and (q._flAny or q.inLog or not V11.START_FL_KLASSE_DRIN)) or q.forced then keep[#keep + 1] = q else raus = raus + 1 end end
+          if raus > 0 then flFilterA = { st = st, key = FL.key } end
+          if (V11.START_FL_REIN_Y or 0) > 0 and not SIMLATE then V11._flRein = { f = InFl, y = V11.START_FL_REIN_Y } end
+          flRest = { f = InFl }
+          if raus > 0 and ns.TestLog then ns.TestLog("RECHNEN", ("Startgebiet Flaeche (%s): erst fertig machen, %d Quests draussen spaeter (%d drin, %d machbar)"):format(FL.key or "?", raus, allIn, mach)) end
+        elseif draussen then
+          -- 1.5.00072 (A430, K Ja zu FRAGE 04:30, Mulgore Ebenenschreiterkralle): Quest mit Geber draussen, Ziel Gegner in der
+          -- Flaeche: nach dem Verlassen nur Orte draussen fuer das Ziel (dichteste Stelle der Fundorte ausserhalb). Gibt es das
+          -- Ziel nur drin, bleibt die Quest weg (nicht zurueck laufen). Schalter V11.START_FL_ZIEL_DRAUSSEN
+          local zielWeg, zielNeu = 0, 0
+          local zielAn = V11.START_FL_ZIEL_DRAUSSEN
+          if (zielAn or (V11.START_FL_ZIEL_PRUEF and not SIMLATE)) and V11.START_FL_GEBER then
+            for _, q in ipairs(cands) do
+              if q._flGeber == false and not q.forced then
+                for _, nd in ipairs(q.nodes or {}) do
+                  if nd.kind == "O" and InFl(nd.map, nd.x, nd.y) then
+                    local list = {}
+                    for _, pt in ipairs(nd.allPts or {}) do if not InFl(pt[1], pt[2], pt[3]) then list[#list + 1] = pt end end
+                    local c = #list > 0 and Densest(list, nd.count or 6)
+                    local cc, wx, wy
+                    if c then cc, wx, wy = World(c[1], c[2], c[3]) end
+                    if not zielAn then
+                      V11._zielLog = V11._zielLog or {}
+                      local lk = tostring(q.id) .. ":" .. tostring(nd.obj)
+                      if ns.TestLog and not V11._zielLog[lk] then
+                        V11._zielLog[lk] = true
+                        local p1 = nd.allPts and nd.allPts[1]
+                        ns.TestLog("RECHNEN", ("Startgebiet Ziel Pruefung (nur Log): Quest %s %s, Ziel %s: Fundorte %s, draussen %d, Stelle %s, Kontinent %s, erster Punkt %s"):format(
+                          tostring(q.id), tostring(q.name), tostring(nd.obj), nd.allPts and tostring(#nd.allPts) or "keine Liste", #list,
+                          c and ("%.3f,%.3f"):format(c[2] or -1, c[3] or -1) or "-", tostring(cc and cc == nd.cont),
+                          p1 and ("%s %s,%s"):format(tostring(p1[1]), tostring(p1[2]), tostring(p1[3])) or "-"))
+                      end
+                    elseif c and cc and cc == nd.cont and not InFl(c[1], c[2], c[3]) then
+                      nd.map, nd.x, nd.y, nd.wx, nd.wy = c[1], c[2], c[3], wx, wy
+                      zielNeu = zielNeu + 1
+                    else
+                      q._flZielDrin = true
+                    end
+                  end
+                end
+                if q._flZielDrin then zielWeg = zielWeg + 1 end
+              end
+            end
+            if (zielWeg > 0 or zielNeu > 0) and ns.TestLog then ns.TestLog("RECHNEN", ("Startgebiet Flaeche verlassen: %d Ziele von Quests mit Geber draussen nach draussen gelegt, %d Quests weg (Ziel nur drin)"):format(zielNeu, zielWeg)) end
+          end
+          for _, q in ipairs(cands) do if ((q._flAny and (V11.START_FL_KLASSE or not q.classQ)) or (q._flZielDrin and not q.classQ)) and not q.forced then raus = raus + 1 else keep[#keep + 1] = q end end
+          if raus > 0 and ns.TestLog then ns.TestLog("RECHNEN", ("Startgebiet Flaeche (%s) verlassen: %d Quests dort fallen raus, kein Zurueck"):format(FL.key or "?", raus)) end
+        end
+        flWeg = raus
+        if raus > 0 then
+          for k = #cands, 1, -1 do cands[k] = nil end
+          for k, q in ipairs(keep) do cands[k] = q end
+        end
+      end
+    end
+    -- 1.5.00045 (A400, S Notizen Mulgore 9 und 12 "erst Gebiet fertig bis Level 5 bis 6"): Grenze V11.START_HART_LV (6 statt 5)
+    if V11.START_HART and SAREA and L0 < (V11.START_HART_LV or 5) and not flAktiv then
+      -- 1.5.00045 b (Sim basis20_00045 Mulgore 854002: Bluthuf lag noch im Kreis, Radius r bis 900 yd mal 1,5): fuer die harte
+      -- Regel hoechstens V11.START_HART_YD (500 yd) um die Mitte, Narache bis Bluthuf sind etwa 570 yd
+      local rr = math.min(math.sqrt(SAREA.r2) * 1.5, V11.START_HART_YD or 500)
+      local rr2, drin, keep, raus, drinLog = rr * rr, 0, {}, 0, 0
+      local drinMach = 0
+      local function In(nd) return nd.cont == SAREA.cont and nd.wx and ((nd.wx - SAREA.wx) ^ 2 + (nd.wy - SAREA.wy) ^ 2) <= rr2 end
+      for _, q in ipairs(cands) do
+        local ok = true
+        for _, nd in ipairs(q.nodes or {}) do if not In(nd) then ok = false; break end end
+        q._hartIn = ok
+        if ok and not q.classQ then
+          drin = drin + 1
+          if q.inLog then drinLog = drinLog + 1 end
+          -- 1.5.00048: machbar jetzt (im Log, oder Level reicht und alle Vorquests erledigt)
+          local mach = q.inLog
+          if not mach and (q.rl or 1) <= L0 then
+            mach = true
+            for _, p in ipairs(q.preSingle or {}) do if not complete[p] then mach = false; break end end
+            if mach and type(q.preGroup) == "table" and #q.preGroup > 0 then
+              local any = false
+              for _, p in ipairs(q.preGroup) do if complete[p] then any = true; break end end
+              -- preGroup: alle noetig (Questie), wie preSingle pruefen
+              for _, p in ipairs(q.preGroup) do if not complete[p] then mach = false; break end end
+            end
+          end
+          if mach then drinMach = (drinMach or 0) + 1 end
+        end
+      end
+      -- 1.5.00043 (B 29.11., Sim basis20_t: Teldrassil 3 von 5 und Skyborne 1 von 6 mit noroute bei Level 4): blieb nur 1 Quest
+      -- im Startgebiet (oft nicht machbar), war die Route leer und das Addon stand. Jetzt erst ab START_HART_MIN Quests drin
+      -- 1.5.00045 (A400, slog basis20_00043 Mulgore 854002): bei L3,8 waren nur noch 2 Quests drin (beide im Log, Abgabe an der
+      -- Narache), die Folge Quests kamen erst danach frei. Die Regel war aus, die Route lief fuer 1656 nach Bluthuf und kam mit
+      -- L4 zurueck. Jetzt gilt die Regel auch, wenn mindestens eine Quest im Log ganz im Startgebiet liegt (die ist machbar, es
+      -- gibt also eine Route, und nach ihrer Abgabe kommen die Folgen dazu)
+      -- 1.5.00047 (Sim basis20_00046 Skyborne 854060: 5 drin, keine machbar, Route 0 Schritte und noroute bei L3,9): war die
+      -- letzte Route mit der Regel leer, gilt die Regel diesmal nicht (dann geht es eben raus)
+      local opt0 = ns.db and ns.db.opt
+      local leer = ns.optHartAn and opt0 and type(opt0.steps) == "table" and #opt0.steps == 0
+      ns.optHartAn = false
+      if leer then
+        if ns.TestLog then ns.TestLog("RECHNEN", ("Start hart aus: letzte Route mit der Regel war leer (%d drin, %d im Log)"):format(drin, drinLog)) end
+      elseif drinMach >= 1 and (drin >= (V11.START_HART_MIN or 3) or drinLog >= 1) then
+        -- 1.5.00048 (Sim basis20_00047 Skyborne 854060: 5 drin, keine machbar, Route leer, noroute bei L3,9, die Regel von
+        -- 00047 griff nicht, weil danach nicht mehr neu gerechnet wurde): nur wenn mindestens eine Quest drin jetzt machbar ist
+        ns.optHartAn = true
+        for _, q in ipairs(cands) do
+          if q._hartIn or q.classQ or q.forced then keep[#keep + 1] = q else raus = raus + 1 end
+        end
+        if raus > 0 then
+          for k = #cands, 1, -1 do cands[k] = nil end
+          for k, q in ipairs(keep) do cands[k] = q end
+          if ns.TestLog then ns.TestLog("RECHNEN", ("Start hart: unter Level %d nur das Startgebiet, %d Quests mit Zielen draussen spaeter (%d drin, %d davon im Log, %d machbar)"):format(V11.START_HART_LV or 5, raus, drin, drinLog, drinMach)) end
+        end
+      end
+    end
+    -- 1.5.00041h (A371 4.1, R Review 4.1 "Startgebiet erst fertig", Schalter V11.START_FERTIG, Standard aus): das Startgebiet
+    -- merken, solange man drin ist. Ist man draussen, fallen Quests ganz im Startgebiet (nicht im Log, keine Klassen Quest) aus
+    -- der Rechnung: kein Zurueck mit Level 8 bis 12 fuer Anfaenger Quests (Mulgore 83, Teldrassil 74 bis 86, Tirisfal 109)
+    if V11.START_FERTIG and ns.db and not flAktiv then
+      if SAREA then
+        ns.db.startArea = { cont = SAREA.cont, wx = SAREA.wx, wy = SAREA.wy, r2 = SAREA.r2 }
+      else
+        local sa = ns.db.startArea
+        if sa and start.cont == sa.cont and start.wx and ((start.wx - sa.wx) ^ 2 + (start.wy - sa.wy) ^ 2) > sa.r2 * 1.44 then
+          local keep, raus = {}, 0
+          for _, q in ipairs(cands) do
+            local inside = not q.inLog and not q.classQ and not q.forced and q.nodes and #q.nodes > 0
+            if inside then
+              for _, nd in ipairs(q.nodes) do
+                if not (nd.cont == sa.cont and nd.wx and ((nd.wx - sa.wx) ^ 2 + (nd.wy - sa.wy) ^ 2) <= sa.r2) then inside = false; break end
+              end
+            end
+            -- 1.5.00052 (S Notiz Mulgore Schritt 51: mit L7,9 zurueck nach Camp Narache fuer Die Kampfeber): auch Quests, die man
+            -- im Startgebiet annimmt (Ziele draussen), fallen raus, wenn man draussen ist und sie nicht im Log hat
+            if not inside and V11.START_FERTIG_ANNEHMEN and not q.inLog and not q.classQ and not q.forced and q.A and q.A.wx
+              and q.A.cont == sa.cont and ((q.A.wx - sa.wx) ^ 2 + (q.A.wy - sa.wy) ^ 2) <= sa.r2 then inside = true end
+            if inside then raus = raus + 1 else keep[#keep + 1] = q end
+          end
+          if raus > 0 then
+            for k = #cands, 1, -1 do cands[k] = nil end
+            for k, q in ipairs(keep) do cands[k] = q end
+            if ns.TestLog then ns.TestLog("RECHNEN", ("Startgebiet erst fertig: %d Quests dort fallen raus, kein Zurueck"):format(raus)) end
+          end
+        end
+      end
+    end
+    -- 1.5.00054 (S Notizen Durotar 98, Teldrassil 211, A409: mit L13 aus dem Brachland nochmal zurueck nach Durotar): Zone
+    -- verlassen heisst fertig. Hat man eine Zone verlassen und ist ihr Level Ende (ns.zones max) hoechstens V11.ZONE_FERTIG_LV
+    -- ueber dem eigenen Level, fallen Quests ganz in dieser Zone aus der Rechnung (nicht im Log, keine Klassen Quest, nicht
+    -- fest). Abgaben von Quests im Log bleiben. Merken nur fuer den Stand jetzt (nicht in den Abschnitten im Voraus, SIMLATE)
+    if V11.ZONE_FERTIG and ns.db then
+      local function PZ(m) return m and ((ns.cityParent and ns.cityParent[m]) or m) or nil end
+      local hereZ = PZ(mapID)
+      ns.db.zoneLeft = ns.db.zoneLeft or {}
+      if not SIMLATE and hereZ then   -- Abschnitt ab jetzt (Fahrplan mit sim.sec bis 1) zaehlt wie der echte Spieler
+        local lz = ns.db.zoneLast
+        if lz and lz ~= hereZ and not ns.db.zoneLeft[lz] then ns.db.zoneLeft[lz] = L0 end
+        ns.db.zoneLast = hereZ
+      end
+      local zl, lim = ns.db.zoneLeft, V11.ZONE_FERTIG_LV or 2
+      local keep, raus = {}, 0
+      for _, q in ipairs(cands) do
+        local zq, ok = nil, not q.inLog and not q.classQ and not q.forced and q.nodes and #q.nodes > 0
+        if ok then
+          for _, nd in ipairs(q.nodes) do
+            local z = PZ(nd.map)
+            if not z or (zq and z ~= zq) then ok = false; break end
+            zq = z
+          end
+        end
+        local zt = ok and zq and ns.zones and ns.zones[zq]
+        if ok and V11.ZONE_FERTIG_NUR_START and zt and (zt.min or 0) > 1 then ok = false end
+        if ok and zq ~= hereZ and zl[zq] and zt and (zt.max or 99) <= L0 + lim then raus = raus + 1 else keep[#keep + 1] = q end
+      end
+      if raus > 0 then
+        for k = #cands, 1, -1 do cands[k] = nil end
+        for k, q in ipairs(keep) do cands[k] = q end
+        if ns.TestLog then ns.TestLog("RECHNEN", ("Zone verlassen ist fertig: %d Quests in verlassenen Zonen fallen raus"):format(raus)) end
+      end
+    end
     -- kein Startgebiet gefunden (oder schon draussen): wie bisher die tiefen Quests der Zone fest mitnehmen
     if seedOn and not SAREA then
       local here = sim and sim.map or (C_Map and C_Map.GetBestMapForUnit and C_Map.GetBestMapForUnit("player"))
@@ -2486,7 +4076,7 @@ function ns.Optimize(targetLevel, done, opts)
           -- 1.2p (P67): Gruende der Sperre (nur Quests, die selbst geprueft wurden, nicht ueber eine Kette), und die haeufigsten
           -- Vorquests, die gar nicht in der Auswahl sind, mit ihrem Grund (warum sie raus sind)
           local cnt, order = {}, {}
-          for id, w in pairs(bWhy) do
+          for id, w in ns.P(bWhy) do
             if not keepSet[id] then
               if not cnt[w] then cnt[w] = 0; order[#order + 1] = w end
               cnt[w] = cnt[w] + 1
@@ -2498,7 +4088,7 @@ function ns.Optimize(targetLevel, done, opts)
           if #parts > 0 then ns.TestLog("RECHNEN", "Nach 60 gesperrt: " .. table.concat(parts, ", ")) end
           -- 1.3f (P67, Pr 02:38: "einmal alle nicht in Auswahl mit Grund gezaehlt"): Gruende aller fehlenden Vorquests
           local rc, ro = {}, {}
-          for id in pairs(preOut) do
+          for id in ns.P(preOut) do
             local w = tostring(whyQ[id] or (complete[id] and "erledigt") or "nicht unter den Kandidaten")
             if not rc[w] then rc[w] = 0; ro[#ro + 1] = w end
             rc[w] = rc[w] + 1
@@ -2508,7 +4098,7 @@ function ns.Optimize(targetLevel, done, opts)
           for _, w in ipairs(ro) do rp[#rp + 1] = ("%s %d"):format(w, rc[w]) end
           if #rp > 0 then ns.TestLog("RECHNEN", "Nach 60 Vorquest nicht in Auswahl, Gruende: " .. table.concat(rp, ", ")) end
           local top = {}
-          for id, nn in pairs(preOut) do top[#top + 1] = { id = id, n = nn } end
+          for id, nn in ns.P(preOut) do top[#top + 1] = { id = id, n = nn } end
           table.sort(top, function(a, b) return a.n > b.n end)
           for i = 1, math.min(#top, V11.REST_DIAG_N) do
             local id = top[i].id
@@ -2629,7 +4219,7 @@ function ns.Optimize(targetLevel, done, opts)
   -- Questlog: auf Forever hoechstens 40 Quests gleichzeitig
   local LOGMAX = ns.LogMax()
   local logStart = 0
-  for _ in pairs(inLog) do logStart = logStart + 1 end
+  for _ in ns.P(inLog) do logStart = logStart + 1 end
   local function LogOK()
     local n = logStart
     for _, nd in ipairs(route) do
@@ -2661,6 +4251,7 @@ function ns.Optimize(targetLevel, done, opts)
   end
 
   local function InsertQuest(q)
+    V11.Z.ins = V11.Z.ins + 1
     local idx = IndexMap(route)
     local cum = CumXP()
     local before = TotalTime(route, start, speed)
@@ -2725,22 +4316,55 @@ function ns.Optimize(targetLevel, done, opts)
   -- Quest einbauen, wenn sie sich lohnt. Allein zu teuer: zusammen mit den Quests in der gleichen
   -- Gegend (Paket) nochmal pruefen. Gibt die aufgenommenen Quests zurueck (oder nil).
   local thr -- wird weiter unten gesetzt
+  local thrBase -- 1.5.00021 (A149): Grenzwert ohne Experiment Faktoren, zum Zaehlen der nur wegen Grenzwert weggelassenen
+  local thrDrop = 0 -- 1.5.00021 (A149 5): so oft wurde der Grenzwert gesenkt statt zu grinden
   local function Need(q)
+    -- 1.5.00021 (A149 1, S: Questreihen und gute Belohnungen nicht weglassen): mit ns.KETTEN_SCHUTZ = true zaehlt der
+    -- Grenzwert nicht fuer Quests, die eine Reihe mit mindestens V11.KS_REST weiteren Quests oeffnen oder ein Upgrade geben
+    if ns.KETTEN_SCHUTZ and ((q.chainRest or 0) >= (V11.KS_REST or 2) or q.upgrade) and not q.lowEm then return 0 end
     local f = (q.unlocks > 0 or q.inLog) and 0.4 or 1
     if q.upgrade then f = math.min(f, 0.3) end
     return (q.classQ or q.startQ or q.forced) and 0 or thr * f
   end
   local function TryAdd(q)
+    V11.Z.try = V11.Z.try + 1
     if q.lowEm and not emergency then q.why = TR"tiefe Quest, nur wenn Quests fehlen"; return nil end
+    -- 1.5.00029 (Review R 1.1 Punkt 2): in dieser Rechnung schon probiert und deutlich zu schlecht, die Route hat sich
+    -- kaum geaendert: nicht nochmal ganz einbauen (nach "Grenzwert gesenkt" probierte Phase3 sonst alles neu, 6.6 Min auf L59)
+    -- 1.5.00029 (Review D1.2): nur ohne Paket (der Paket Versuch laeuft sonst nie mehr), nur bei gleichem safeL (relax,
+    -- WarmUp), Grenze 0.5 bis es eine Regel je Gebiet gibt
+    -- 1.5.00030 (A245, D1.2 Urteil): Vorquests einer anderen Quest in der Auswahl (sie oeffnen eine Kette) nie ueberspringen,
+    -- ihr Wert zeigt sich erst mit der Folgequest
+    if V11.vqTag ~= busyAt then
+      V11.vqTag, V11.vq = busyAt, {}
+      for _, c in ipairs(cands) do
+        for _, id in ipairs(c.preSingle or {}) do V11.vq[id] = true end
+        for _, id in ipairs(c.preGroup or {}) do V11.vq[id] = true end
+      end
+    end
+    if V11.RATE_MERKEN ~= false and q.rateTag == busyAt and q.rateLast and not q.special and not V11.vq[q.id]
+      and not (q.pkg and #q.pkg > 0) and q.rateSafe == q.safeL then
+      local n0 = q.lenLast or 0
+      if q.rateLast < Need(q) * (V11.RATE_F or 0.5) and math.abs(#route - n0) <= math.max(4, n0 * 0.1) then
+        q.why = q.why or TR"lohnt sich nicht (zu weit für zu wenig XP)"
+        return nil
+      end
+    end
     local dt, ins = InsertQuest(q)
     if not dt then return nil end
     -- Klassenquest eines Mitlaeufers: alle warten auf ihn. Dauert sie lange, macht er sie lieber als Abstecher
     if q.otherCls and dt > 900 then Remove(ins); q.why = TR"Klassenquest eines Mitspielers, zu lang (Abstecher)"; return nil end
     local need = Need(q)
+    -- 1.5.10046 (A174 1): grosse Belohnung nur ohne Grenzwert, wenn der Umweg klein ist. Sonst zaehlt sie wie jede Quest
+    if ns.BELOHNUNG_LOHNEND == true and q.upgrade and dt > (V11.UPG_UMWEG_S or 180) then
+      q.upgrade = nil; need = Need(q); q.upgrade = true
+    end
     local rate = (q.value * (q.gw or 1) + (q.chain or 0) * 0.5 * (q.gs or 1)) / math.max(1, dt) * 3600
     local over = opts.maxTime and TotalTime(route, start, speed, true) > opts.maxTime
     -- 1.3l: Quest eines besonderen Ziels (q.special, zb Schlafsack Reihe) zaehlt nicht nach EP pro Stunde, sie muss rein
-    if (rate >= need or q.special) and not over then q.why = nil; return { q } end
+    if (rate >= need or q.special) and not over then q.why = nil; q.rateLast = nil; return { q } end
+    if not over then q.rateLast, q.lenLast, q.rateTag, q.rateSafe = rate, #route, busyAt, q.safeL end
+    if not over and thrBase and thr and thr > thrBase and rate >= need * thrBase / thr then q.dropThr = true end
     Remove(ins)
     if not over and q.pkg and #q.pkg > 0 then
       local before = TotalTime(route, start, speed)
@@ -2808,11 +4432,38 @@ function ns.Optimize(targetLevel, done, opts)
     for _, q in ipairs(cands) do
       for _, id in ipairs(q.preSingle or {}) do if byId[id] then byId[id].unlocks = byId[id].unlocks + 1 end end
       for _, id in ipairs(q.preGroup or {}) do if byId[id] then byId[id].unlocks = byId[id].unlocks + 1 end end
+      q.dropThr = nil
     end
     -- Upgrades aus der Ausruestungsseite zaehlen wie eine gute Belohnung
     local upg = {}
     for _, g in ipairs(ns.gearQuests or {}) do if g.id and (g.gain or 0) > 0 then upg[g.id] = true end end
+    -- 1.5.10046 (A174 1, S 12:49: nur LOHNENDE Belohnungen einplanen): mit ns.BELOHNUNG_LOHNEND zaehlt eine Belohnung nur, wenn
+    -- sie gross ist (bestes Item mindestens V11.UPG_MIN_PCT Prozent besser als deins, Dungeon Quests nicht). Kleinere nur als
+    -- Hinweis bei der Abgabe (Belohnungs Vorschlag). Der Umweg wird in TryAdd geprueft (V11.UPG_UMWEG_S)
+    if ns.BELOHNUNG_LOHNEND == true then
+      for _, g in ipairs(ns.gearQuests or {}) do
+        if g.id and upg[g.id] and (g.dungeon or (g.pct or 0) < (V11.UPG_MIN_PCT or 10)) then upg[g.id] = nil end
+      end
+    end
     for _, q in ipairs(cands) do q.upgrade = upg[q.id] or nil end
+    -- 1.5.00021 (A149 1): Laenge der Reihe hinter einer Quest (wie viele Folgequests noch kommen, laengster Weg)
+    if ns.KETTEN_SCHUTZ then
+      local succ, memo = {}, {}
+      for _, q in ipairs(cands) do
+        for _, id in ipairs(q.preSingle or {}) do local p = byId[id]; if p then succ[p] = succ[p] or {}; table.insert(succ[p], q) end end
+        for _, id in ipairs(q.preGroup or {}) do local p = byId[id]; if p then succ[p] = succ[p] or {}; table.insert(succ[p], q) end end
+      end
+      local function Depth(q, d)
+        if memo[q] then return memo[q] end
+        if d > 12 then return 0 end
+        memo[q] = 0
+        local best = 0
+        for _, nq in ipairs(succ[q] or {}) do local v = 1 + Depth(nq, d + 1); if v > best then best = v end end
+        memo[q] = best
+        return best
+      end
+      for _, q in ipairs(cands) do q.chainRest = Depth(q, 0) end
+    end
     -- Gefahr: Mobs weit ueber dir, Elite allein. Starke Solo Klassen duerfen etwas frueher.
     local _, cls = UnitClass("player")
     -- Mobs hoechstens 2 Level ueber dir (Questlevel auch hoechstens 2).
@@ -2845,7 +4496,7 @@ function ns.Optimize(targetLevel, done, opts)
       -- Sascha 08:35: Gegner, die man toeten muss, hoechstens 2 ueber dir; Gegner, die am Zielort nur herumstehen,
       -- hoechstens 4 ueber dir; in der Gruppe je 1 Level mehr
       local foeCap
-      if q.mobMax then foeCap = q.mobMax - 2 end
+      if q.mobMax then foeCap = q.mobMax - ns.FoeUpOr(2) end
       if q.areaL and (not foeCap or q.areaL - 4 > foeCap) then foeCap = q.areaL - 4 end
       q.foeL = math.max(q.mobMax or 0, q.areaL or 0)
       -- feste Grenze, auch fuer Quests im Log (LogMobLo). Ist das Log voll und sonst nichts machbar, fragt das Addon
@@ -2859,6 +4510,8 @@ function ns.Optimize(targetLevel, done, opts)
         q.mobSafe = safe
         -- auch ohne bekannte Mobs: keine Quest weit ueber deinem Level (rot), sie kommt etwas spaeter dran
         local qup = (ns.FLOW and ns.FLOW.qlUp) or 2
+        -- 1.5.00011 (vexp2): Polster (Quests 1 Level hoeher) nur bis Level POLSTER_BIS
+        if ns.EXP2 and (ns.EXP2.POLSTER_BIS or 0) > 0 and L0 <= ns.EXP2.POLSTER_BIS and qup > 0 then qup = qup + 1 end
         -- 20.3t (S 06:36, Option B): in der Gruppe beim Nachrechnen einer Luecke Quests bis 3 statt 2 ueber dir
         if inGrp and opts.gapUp and qup > 0 then qup = qup + opts.gapUp end
         if grpEnd and qup > 0 and not opts.gapUp then qup = qup + 1 end
@@ -3055,6 +4708,15 @@ function ns.Optimize(targetLevel, done, opts)
       local gw = (ns.FLOW and ns.FLOW.grindW) or 1
       if ns.dbgHook then ns.dbgHook("effg", grind, okE and e or 0, thr) end
       thr = thr * f * gw
+      if thrBase then thrBase = thrBase * f * gw end
+      local w = V11.thrWoher
+      local wv = thr / math.max(1, grind)
+      if ns.TestLog and w and not SIMLATE and math.abs(wv - (V11.thrLast or -1)) > 0.02 then
+        V11.thrLast = wv
+        ns.TestLog("GRENZWERT", ("%.2f vom Grinden = thrF %s (%s) x GRENZ_F %s x Abschnitt %s x Grind Anteil %.2f (echtes Grinden hier %d von %d XP je Std%s) x grindW %s"):format(
+          thr / math.max(1, grind), tostring(w.thrF or "-"), w.quelle, tostring(w.grenzF), tostring(w.ab), f, math.floor((okE and e) or 0), math.floor(grind),
+          opts.grindProf and "" or ", Grinden aus: kein Anteil", tostring(gw)))
+      end
     end
     pass, qi = 1, 0
     Later(Blocks)
@@ -3064,7 +4726,24 @@ function ns.Optimize(targetLevel, done, opts)
   -- Speed Leveling: nur Quests, die schneller als Grinden sind; den Rest fuellen Grind Pausen
   -- Normal: Quests gehen vor, auch wenn Grinden etwas schneller waere. Nur was wirklich nichts bringt
   -- (weiter Weg fuer ein paar XP) faellt raus. Speed Leveling bleibt streng.
-  thr = (opts.all or opts.logOnly or opts.gearQ or opts.goldAll) and 0 or grind * (opts.thrF or (opts.speed and 0.9 or 0.2))
+  thr = (opts.all or opts.logOnly or opts.gearQ or opts.goldAll or ns.FOLGE) and 0 or grind * (opts.thrF or (opts.speed and 0.9 or 0.2))
+  thrBase = thr
+  -- 1.5.00021 (A149 4): Grenzwert Faktor je Klasse (ns.EXP_THR_CLS = { WARRIOR = 3.5, ... }), nur fuer Experimente
+  if type(ns.EXP_THR_CLS) == "table" and thr > 0 then
+    local _, c = UnitClass("player"); if ns.simClass then c = ns.simClass end
+    local f = c and ns.EXP_THR_CLS[c] or ns.EXP_THR_CLS.REST
+    if f then thr = thr * f end
+  end
+  -- 1.5.00021 (A151, S 09:39 Ja, Sim Runde 2: 105.4 h statt 108.8, Grinden 0.0): Grenzwert 0.6 statt 0.2 (mal V11.GRENZ_F)
+  -- zusammen mit "kein Grinden" (unten). Notschalter ns.GRENZ_ALT = true = alter Wert. Tempo Schnell bleibt wie bisher.
+  -- Experimente setzen ns.EXP_THR_F, das ersetzt V11.GRENZ_F
+  if thr > 0 and ns.GRENZ_ALT ~= true and not opts.speed then thr = thr * (ns.EXP_THR_F or V11.GRENZ_F) end
+  do local f = V11.ABVal("thrF", L0); if f and thr > 0 then thr = thr * f end end
+  -- 1.5.00031 (A258 V7): Herkunft vom Grenzwert fuer die Log Zeile GRENZWERT (Normal: thrF 0.4 aus LEVEL_STEPS ueber ModeFor,
+  -- mal GRENZ_F 3, mal Grind Anteil hier unten). 0.2 ist nur der Ersatz, wenn kein Modus mitkommt
+  V11.thrWoher = { thrF = opts.thrF, quelle = opts.thrF and "Modus" or (opts.speed and "Schnell Ersatz 0.9" or "Ersatz 0.2"),
+    grenzF = (thr > 0 and ns.GRENZ_ALT ~= true and not opts.speed) and (ns.EXP_THR_F or V11.GRENZ_F) or 1, ab = V11.ABVal("thrF", L0) or 1,
+    null = (opts.all or opts.logOnly or opts.gearQ or opts.goldAll) and true or false }
 
 
   ------------------------------------------------------------
@@ -3216,7 +4895,7 @@ function ns.Optimize(targetLevel, done, opts)
       rounds = rounds + 1
       if rounds > 5 or base >= CAP then Done(); return end
       trials, results, ti = {}, {}, 0
-      for c in pairs(conts) do
+      for c in ns.P(conts) do
         if c == pos.cont then
           table.insert(trials, { c = c, bs = pos, cross = 0 })
         else
@@ -3249,7 +4928,7 @@ function ns.Optimize(targetLevel, done, opts)
         for _, t in ipairs(trials) do
           if t.travel then per[t.c] = per[t.c] or {}; table.insert(per[t.c], t) else table.insert(out, t) end
         end
-        for _, l in pairs(per) do
+        for _, l in ns.P(per) do
           table.sort(l, function(x, y) return x.cross < y.cross end)
           for i = 1, math.min(keep, #l) do table.insert(out, l[i]) end
         end
@@ -3318,6 +4997,19 @@ function ns.Optimize(targetLevel, done, opts)
         end
       end
     end
+    -- 1.5.00021 (A149 5, S: am liebsten nie grinden): mit ns.KEIN_GRIND = true erst den Grenzwert stufenweise senken
+    -- (halbieren, bis zum Grundwert), bevor tiefere Quests oder Grinden kommen. Holt die schwaechsten weggelassenen
+    -- Quests zurueck, solange XP fehlt
+    if ns.KEIN_GRIND ~= false and ns.GRENZ_ALT ~= true and thrBase and thr > thrBase * 1.01 and totalXP < xpNeed * 0.95 and thrDrop < 4
+      and not (opts.gold or opts.rep or opts.logOnly or opts.gearQ) then
+      thrDrop = thrDrop + 1
+      local alt = thr
+      thr = math.max(thrBase, thr * 0.5)
+      V11.Z.thr = V11.Z.thr + 1
+      if ns.TestLog then ns.TestLog("RECHNEN", ("Grenzwert gesenkt statt grinden: Stufe %d, %.2f auf %.2f (XP %d von %d)"):format(thrDrop, alt / math.max(1, grind), thr / math.max(1, grind), math.floor(totalXP), math.floor(xpNeed))) end
+      qi = 0; pass = 1
+      Later(Phase3); return
+    end
     -- Notfall vor dem Grinden: tiefere gruene Quests (bis 7 unter dir) dazu nehmen
     if not emergency and emDown > 0 and totalXP < xpNeed * 0.95 then
       local nLow = 0
@@ -3363,11 +5055,26 @@ function ns.Optimize(targetLevel, done, opts)
     end
     local wsel = {}
     for _, q in ipairs(order) do if not chosen[q.id] then local r = q.why or TR"nicht eingeplant"; wsel[r] = (wsel[r] or 0) + 1 end end
+    -- 1.5.00031 (A258 V8): Grund je Quest als kurzer Satz fuer das Fenster (Quest Check), nur im Spiel
+    if not SIMLATE then
+      local wq = {}
+      for _, q in ipairs(order) do if q.id and not chosen[q.id] then wq[q.id] = ns.OptWhyText(q) end end
+      ns.optWhyQ = wq
+    end
     -- 19.11: Quests im Log, deren Gegner noch zu hoch sind (fuer "Questlog aufräumen"), mit dem Level der Gegner
     local lm = {}
     for _, q in ipairs(order) do if q.logMob and not chosen[q.id] then lm[q.id] = q.foeL or 0 end end
     if not SIMLATE then ns.optLogMob = lm end
     ns.optWhySel = wsel
+    -- 1.5.00021 (A149 1): wie viele Quests nur wegen dem hoeheren Grenzwert fehlen (mit Grundwert waeren sie drin)
+    if ns.TestLog and thrBase and thr and thr > thrBase * 1.01 then
+      local nT = 0
+      for _, q in ipairs(order) do if q.dropThr and not chosen[q.id] then nT = nT + 1 end end
+      ns.TestLog("RECHNEN", ("Grenzwert %.2f statt %.2f: %d Quests nur deshalb weg, Kettenschutz %s"):format(thr / math.max(1, grind), thrBase / math.max(1, grind), nT, ns.KETTEN_SCHUTZ and "an" or "aus"))
+    end
+    -- 1.5.00006 (A055, Vergleich RestedXP und Polestar): fuer den Sim je Quest den Grund lesbar machen, nur mit Schalter
+    -- ns.OPT_WHY_KEEP (sonst bleiben die Tabellen nicht haengen). ns.OptWhyOf(qid) gibt Zustand und Grund
+    if ns.OPT_WHY_KEEP then ns.optKeep = { whyQ = whyQ, byId = byId, chosen = chosen, complete = complete } end
     if ns.dbgHook then ns.dbgHook("why", wsel, L0, xpNeed, totalXP, thr, grind, order, chosen, complete) end
     -- Details zu fehlenden Vorquests (fuer /klg warum)
     local det = {}
@@ -3422,6 +5129,14 @@ function ns.Optimize(targetLevel, done, opts)
   -- 4. Or-opt: einzelne Knoten an die beste erlaubte Stelle verschieben
   local improveRound, ni = 0, 0
   -- XP, die vor dem Annehmen da sein muss (Mindestlevel, gefaehrliche Quests etwas spaeter)
+  -- 1.5.00004 (A033 M90, S: am Questgeber alles annehmen): im Hub Schritt gilt fuers Annehmen nur das Mindestlevel (wie im
+  -- Spiel) und das Zonen Level, nicht safeL. Die Ziele (Gegner) bleiben, wo sie sind, und muessen safeL weiter erfuellen
+  local hubA = false
+  local function NeedXPA(q)
+    local rl = q.rl or 1
+    if q.zoneL and q.zoneL > rl then rl = q.zoneL end
+    return (ns.xpTotal[rl] or 0) - xp0
+  end
   local function NeedXP(q)
     local rl = q.rl or 1
     if q.safeL and q.safeL > rl then rl = math.min(60, q.safeL) end
@@ -3436,7 +5151,8 @@ function ns.Optimize(targetLevel, done, opts)
     local function After(m) if m and idx[m] then lo = math.max(lo, idx[m] + 1) end end
     local function Before(m) if m and idx[m] then hi = math.min(hi, idx[m] - 1) end end
     if n.kind == "A" then
-      for _, o in ipairs(q.objNodes) do Before(o) end
+      for _, o in ipairs(q.objNodes) do if not o.startDrop then Before(o) end end
+      After(q.dropNode)   -- 1.5.00008: erst der Drop, dann anklicken
       Before(q.T)
       for _, id in ipairs(q.preSingle or {}) do local pq = chosen[id]; if pq then After(pq.T) end end
       for _, id in ipairs(q.preGroup or {}) do local pq = chosen[id]; if pq then After(pq.T) end end
@@ -3449,7 +5165,7 @@ function ns.Optimize(targetLevel, done, opts)
         end
       end
     elseif n.kind == "O" then
-      if not n.pre then After(q.A) end
+      if n.startDrop then Before(q.A) elseif not n.pre then After(q.A) end
       Before(q.T)
       if not q.A and cum then
         local ml = LogMobLo(q, cum)
@@ -3462,7 +5178,7 @@ function ns.Optimize(targetLevel, done, opts)
       After(q.A)
       for _, o in ipairs(q.objNodes) do After(o) end
       -- Folgequests muessen danach angenommen werden
-      for _, oq in pairs(chosen) do
+      for _, oq in ns.P(chosen) do
         local dep = false
         for _, id in ipairs(oq.preSingle or {}) do if id == q.id then dep = true end end
         for _, id in ipairs(oq.preGroup or {}) do if id == q.id then dep = true end end
@@ -3489,7 +5205,11 @@ function ns.Optimize(targetLevel, done, opts)
   -- Quests, die ganz im Startgebiet liegen, kommen nach vorne (Reihenfolge bleibt sonst gleich).
   local function StartFirst()
     if L0 >= 10 or not SAREA then return end
-    local function In(n) return Region(n) == "S" end
+    local rr2 = SAREA.r2 * ((V11.START_RAND or 1) ^ 2)
+    local function In(n)
+      if Region(n) == "S" then return true end
+      return V11.START_RAND and n.cont == SAREA.cont and n.wx and ((n.wx - SAREA.wx) ^ 2 + (n.wy - SAREA.wy) ^ 2) <= rr2 or false
+    end
     if not In(start) then return end
     local function Key(n) return (n.q and n.q.id and n.q.id > 0) and n.q or n end
     local allIn = {}
@@ -3523,7 +5243,10 @@ function ns.Optimize(targetLevel, done, opts)
         if allIn[k] then
           if n.kind == "A" and n.q and (not PreIn(n.q) or NeedXP(n.q) > sum) then allIn[k] = false; again = true
           elseif n.kind == "T" and n.q then sum = sum + (n.q.value or 0)
-          elseif n.kind == "G" then sum = sum + (n.gain or 0) end
+          elseif n.kind == "G" then sum = sum + (n.gain or 0)
+          -- 1.5.00041h (A371 4.1): mit V11.START_FERTIG zaehlen auch die Kill XP im Startgebiet, sonst fallen Quests mit Level 4
+          -- bis 5 aus "Startgebiet zuerst" und es geht zu frueh ins naechste Dorf (Mulgore Schritt 12 bis 30)
+          elseif V11.START_FERTIG and n.kind == "O" and n.kxp then sum = sum + n.kxp end
         end
       end
     end
@@ -3531,10 +5254,62 @@ function ns.Optimize(targetLevel, done, opts)
     for _, n in ipairs(route) do
       if allIn[Key(n)] then a[#a + 1] = n else b[#b + 1] = n end
     end
-    if #a == 0 or #b == 0 then return end
+    if #a == 0 or (#b == 0 and not (flRest and V11.START_FL_REST_ZUERST)) then return end
+    -- 1.5.00069 (A426 1, start_pruef 00068 Teldrassil 6 von 8): mit der Startgebiet Flaeche (Phase a, V11._flRein) im Rest
+    -- erst die Stopps in der Flaeche, dann die draussen (Reihenfolge je Teil bleibt). Vorher lag zb die Abgabe in Dolanaar vor
+    -- der Iverron Kette (in "a" fehlte sie wegen Level), dann ging es zurueck nach Shadowglen. Nur wenn Annehmen vor Ziel und
+    -- Abgabe bleibt und jede Vorquest vorher abgegeben ist, sonst wie bisher
+    local flNeu = 0
+    local fr = flRest
+    -- 1.5.00071 (A429, 00070 ohne Wirkung): die Dolanaar Abgaben lagen schon im vorderen Teil (Kreis um den Start mit
+    -- START_RAND reicht bis Dolanaar). Darum ueber die ganze Route (vorne und Rest): erst alle Stopps in der Flaeche, dann
+    -- die draussen, Reihenfolge je Teil bleibt, gleiche Pruefung (Annehmen vor Ziel und Abgabe, Vorquest vorher abgegeben)
+    if fr and V11.START_FL_REST_ZUERST then
+      local all = {}
+      for _, n in ipairs(a) do all[#all + 1] = n end
+      for _, n in ipairs(b) do all[#all + 1] = n end
+      local bi, bo = {}, {}
+      for _, n in ipairs(all) do
+        if n.map and n.x and n.y and fr.f(n.map, n.x, n.y) then bi[#bi + 1] = n else bo[#bo + 1] = n end
+      end
+      local diff = false
+      for i = 1, #bi do if all[i] ~= bi[i] then diff = true; break end end
+      local why = "schon in Ordnung"
+      if #bi > 0 and #bo > 0 and diff then
+        local nb = {}
+        for _, n in ipairs(bi) do nb[#nb + 1] = n end
+        for _, n in ipairs(bo) do nb[#nb + 1] = n end
+        local pos, posA, posT = {}, {}, {}
+        for i, n in ipairs(nb) do
+          pos[n] = i
+          if n.q then if n.kind == "A" then posA[n.q] = posA[n.q] or i elseif n.kind == "T" then posT[n.q] = i end end
+        end
+        local ok = true
+        for _, n in ipairs(nb) do
+          local q = n.q
+          if q and n.kind ~= "A" and posA[q] and posA[q] > pos[n] then ok = false; why = "Annehmen nach Ziel"; break end
+          if q and n.kind == "A" then
+            for _, id in ipairs(q.preSingle or {}) do
+              local pq = chosen[id]
+              if pq and posT[pq] and posT[pq] > pos[n] then ok = false; why = "Vorquest"; break end
+            end
+            for _, id in ipairs(q.preGroup or {}) do
+              local pq = chosen[id]
+              if pq and posT[pq] and posT[pq] > pos[n] then ok = false; why = "Vorquest"; break end
+            end
+          end
+          if not ok then break end
+        end
+        if ok then
+          a, b = nb, {}
+          flNeu = #bi; why = "umgestellt"
+        end
+      end
+      if ns.TestLog then ns.TestLog("RECHNEN", ("Startgebiet Flaeche: %d Stopps drin, %d draussen, %s"):format(#bi, #bo, why)) end
+    end
     -- schon richtig sortiert?
-    local sorted = true
-    for i = 1, #a do if route[i] ~= a[i] then sorted = false break end end
+    local sorted = flNeu == 0
+    if sorted then for i = 1, #a do if route[i] ~= a[i] then sorted = false break end end end
     if sorted then return end
     for i = #route, 1, -1 do route[i] = nil end
     for _, n in ipairs(a) do route[#route + 1] = n end
@@ -3588,14 +5363,15 @@ function ns.Optimize(targetLevel, done, opts)
       -- eine Verschiebung darf nie eine Level Verletzung gegen eine falsche Reihenfolge tauschen
       local W = 100
       if nd.kind == "A" then
-        for _, o in ipairs(q.objNodes or {}) do if idx[o] and idx[o] < p and not o.pre then bad = bad + W end end
+        for _, o in ipairs(q.objNodes or {}) do if idx[o] and idx[o] < p and not o.pre and not o.startDrop then bad = bad + W end end
         if q.T and idx[q.T] and idx[q.T] < p then bad = bad + W end
         for _, id in ipairs(q.preSingle or {}) do local pq = chosen[id]; if pq and pq.T and idx[pq.T] and idx[pq.T] > p then bad = bad + W end end
         for _, id in ipairs(q.preGroup or {}) do local pq = chosen[id]; if pq and pq.T and idx[pq.T] and idx[pq.T] > p then bad = bad + W end end
-        local need = NeedXP(q)
+        local need = hubA and NeedXPA(q) or NeedXP(q)
         if need > 0 and cum[p] < need then bad = bad + 1 end
       elseif nd.kind == "O" then
         if not nd.pre and q.A and idx[q.A] and idx[q.A] > p then bad = bad + W end
+        if hubA and not nd.pre then local need = NeedXP(q); if need > 0 and cum[p] < need then bad = bad + 1 end end
         if q.T and idx[q.T] and idx[q.T] < p then bad = bad + W end
         for _, m in ipairs(nd.needs or {}) do if idx[m] and idx[m] > p then bad = bad + W end end
       elseif nd.kind == "T" then
@@ -3660,7 +5436,37 @@ function ns.Optimize(targetLevel, done, opts)
   -- geholt, wenn es nichts verletzt (Vorquest, Level, Questlog, Annehmen vor Ziel und Abgabe) und der Umweg klein
   -- bleibt (je Quest hoechstens ca 140 Yards mehr, alles zusammen hoechstens 3 % der Zeit). So holt man im Ort alle
   -- Quests auf einmal statt spaeter extra zurueck. Allgemein, keine Quest Liste.
-  local HUB_YD, HUB_EXTRA_YD, HUB_PCT = 70, 140, 0.03
+  -- 1.5.00004 (A029 A030 M90, S: am Questgeber alles annehmen, was im Umkreis geht): Umweg Grenze groesser (250 yd je
+  -- Quest, 6 % der Zeit), Naehe 90 yd. Werte in ns.FLOW.hub (yd, extra, pct) fuer den Sim einstellbar
+  local HF = (ns.FLOW and ns.FLOW.hub) or {}
+  local HUB_YD, HUB_EXTRA_YD, HUB_PCT = HF.yd or 90, HF.extra or 250, HF.pct or 0.06
+  do local f = V11.ABVal("hubF", L0); if f then HUB_EXTRA_YD, HUB_PCT = HUB_EXTRA_YD * f, HUB_PCT * f end end
+  -- 1.5.00041p (A378 1, R Review 4.3 "Hub erst leer", Schalter V11.HUB_LEER, Standard aus): beim ersten Besuch eines Hubs alles
+  -- annehmen, was die Route dort spaeter will. Mehr Versuche je Quest (20 statt 6), mehr Kopien (400 statt 150), doppeltes
+  -- Zeit Budget und anderthalb mal Umweg. Prueft weiter Reihenfolge, Vorquest, Annehmen Level und Questlog (Viol)
+  local HUB_TRY, HUB_COPIES = 6, 150
+  if V11.HUB_LEER then HUB_TRY, HUB_COPIES, HUB_EXTRA_YD, HUB_PCT = 20, 400, HUB_EXTRA_YD * 1.5, HUB_PCT * 2 end
+  -- 1.5.00041q (A381 2a): am Standort zuerst alles annehmen. Annehmen Knoten im Hub Umkreis um den Startpunkt der Rechnung
+  -- rutschen nach vorne (in ihrer Reihenfolge), wenn Viol nicht schlechter wird (Vorquest, Annehmen Level, Questlog)
+  local function StartHier()
+    if not V11.START_ANNEHMEN or opts.logOnly or #route < 2 or not (start and start.wx) then return end
+    local base, p, moved = Viol(route), 1, 0
+    for k = 1, #route do
+      local n = route[k]
+      if n.kind == "A" and n.q and n.wx and n.cont == start.cont and ((n.wx - start.wx) ^ 2 + (n.wy - start.wy) ^ 2) <= HUB_YD * HUB_YD then
+        if k == p then p = p + 1
+        else
+          local t = {}
+          for i, x in ipairs(route) do t[i] = x end
+          table.remove(t, k); table.insert(t, p, n)
+          if Viol(t) <= base then
+            table.remove(route, k); table.insert(route, p, n); p = p + 1; moved = moved + 1
+          end
+        end
+      end
+    end
+    if moved > 0 and ns.TestLog then ns.TestLog("RECHNEN", ("Am Standort zuerst annehmen: %d Quests nach vorne"):format(moved)) end
+  end
   local function HubFirst()
     if opts.logOnly or opts.gold or opts.rep or opts.gearQ or opts.farm or #route < 4 then return end
     local base = TotalTime(route, start, speed)
@@ -3668,6 +5474,7 @@ function ns.Optimize(targetLevel, done, opts)
     -- 20.3o (Da Pruefung Nr 5): jeder Versuch kopiert die Route und prueft sie ganz (O(n) je Versuch). Hoechstens 150
     -- Versuche pro Rechnung, sonst haengt das Bild bei langen Alles Routen (laeuft in pcall, kann nicht pausieren)
     local copies = 0
+    local hubNo = 0
     local baseBad = Viol(route)
     local function Near(a, b)
       if not (a and b and a.wx and b.wx) or a.map ~= b.map then return false end
@@ -3678,28 +5485,124 @@ function ns.Optimize(targetLevel, done, opts)
     while j <= #route do
       local n = route[j]
       local done = false
+      local why, tried = nil, 0   -- 1.5.00004 (A025 M90): warum nicht beim ersten Besuch angenommen (Log)
       if n.kind == "A" and n.q and n.wx then
         local prev, nxt = route[j - 1], route[j + 1]
         local gain = D(prev, n) + (nxt and (D(n, nxt) - D(prev, nxt)) or 0)
-        local tried = 0
-        for k = 1, j - 2 do
+        -- 1.5.00041h (A371 4.2, R Review 3.2 "1 statt 3"): Schalter V11.FOLGE_SOFORT. Die Folge Quest wird zuerst direkt hinter
+        -- der Abgabe ihrer Vorquest beim selben Questgeber versucht (gleicher Ort, kein Umweg), vor allen anderen Stellen
+        -- und ausserhalb der 6 Versuche. Aus: wie bisher
+        local ks, folgeN = {}, 0
+        if V11.FOLGE_SOFORT and (n.q.preSingle or n.q.preGroup) then
+          local im = IndexMap(route)
+          for _, lst in ipairs({ n.q.preSingle or {}, n.q.preGroup or {} }) do
+            for _, id in ipairs(lst) do
+              local pq = chosen[id]
+              local pk = pq and pq.T and im[pq.T]
+              if pk and pk < j - 1 and Near(route[pk], n) then ks[#ks + 1] = pk end
+            end
+          end
+          folgeN = #ks
+        end
+        for k = 1, j - 2 do ks[#ks + 1] = k end
+        for ki, k in ipairs(ks) do
           local h = route[k]
-          if tried < 6 and copies < 150 and Near(h, n) then
+          if (tried < HUB_TRY or ki <= folgeN) and copies < HUB_COPIES and Near(h, n) then
             tried = tried + 1
             local after = route[k + 1]
             local add = D(h, n) + (after and (D(n, after) - D(h, after)) or 0)
             local extra = add - gain
-            if extra <= HUB_EXTRA_YD and spent + math.max(0, extra) / speed <= budget then
+            -- 1.5.00049 (A400 feste Regel, Durotar 4402 und 5441: ab L1 an der Startstelle offen, wegen "Umweg 1414 yd" erst bei
+            -- Stopp 16): Annehmen an der Startstelle (Hub Stopp im Hub Umkreis um den Startpunkt der Rechnung) unter START_HART_LV
+            -- ohne Umweg Grenze. Reihenfolge, Vorquest, Level und Questlog (Viol) gelten weiter. Schalter V11.START_ANNEHMEN_FEST
+            local amStart = V11.START_ANNEHMEN_FEST and L0 < (V11.START_HART_LV or 6) and start and start.wx and h.wx and h.cont == start.cont
+              and ((h.wx - start.wx) ^ 2 + (h.wy - start.wy) ^ 2) <= HUB_YD * HUB_YD
+            local passt = amStart or (extra <= HUB_EXTRA_YD and spent + math.max(0, extra) / speed <= budget)
+            if not passt then why = why or ("Umweg %d yd"):format(math.floor(extra)) end
+            if passt then
               copies = copies + 1
               local r = {}
               for p = 1, #route do if p ~= j then r[#r + 1] = route[p] end; if p == k then r[#r + 1] = n end end
-              if Viol(r) <= baseBad then
+              local vb = Viol(r)
+              if vb > baseBad then
+                -- 1.5.00004 (A030): Grund genauer, Vorquest und Level sind richtig so, Reihenfolge sonst nicht
+                local q = n.q
+                local idx2 = IndexMap(r)
+                local pos = idx2[n] or 0
+                local vor = false
+                for _, id in ipairs(q.preSingle or {}) do local pq = chosen[id]; if pq and pq.T and idx2[pq.T] and idx2[pq.T] > pos then vor = true end end
+                for _, id in ipairs(q.preGroup or {}) do local pq = chosen[id]; if pq and pq.T and idx2[pq.T] and idx2[pq.T] > pos then vor = true end end
+                if vor then why = "Vorquest noch offen"
+                elseif vb - baseBad >= 100 then why = "Reihenfolge"
+                else
+                  -- 1.5.00004 (A034): Questlog voll und Level getrennt
+                  local nl, voll = logStart, false
+                  for _, nd in ipairs(r) do
+                    if nd.kind == "A" then nl = nl + 1; if nl > LOGMAX then voll = true; break end
+                    elseif nd.kind == "T" then nl = nl - 1 end
+                  end
+                  why = voll and "Questlog voll" or ((q.zoneL and q.zoneL > (q.rl or 1)) and "Zone erst spaeter" or "Level")
+                end
+              end
+              if vb <= baseBad then
                 for p = #route, 1, -1 do route[p] = nil end
                 for p, nd in ipairs(r) do route[p] = nd end
                 spent = spent + math.max(0, extra) / speed
                 moves = moves + 1
                 done = true
                 if ns.TestLog and moves <= 5 then ns.TestLog("RECHNEN", ("Quest Hub: %s gleich mitnehmen (Stopp %d statt %d, Umweg %d yd)"):format(tostring(n.q.name), k + 1, j, math.floor(math.max(0, extra)))) end
+                if ki <= folgeN and ns.TestLog then ns.TestLog("RECHNEN", ("Folge Quest sofort: %s gleich nach der Abgabe der Vorquest (Stopp %d statt %d)"):format(tostring(n.q.name), k + 1, j)) end
+                break
+              end
+            end
+          end
+        end
+      end
+      if not done and tried > 0 and why and ns.TestLog then
+        hubNo = hubNo + 1
+        if hubNo <= 8 then
+          local q = n.q
+          ns.TestLog("RECHNEN", ("Quest Hub: %s (qid %s) nicht beim ersten Besuch (%s), rl %s ql %s safeL %s zoneL %s, Annehmen erst Stopp %d"):format(tostring(q.name), tostring(q.id), why,
+            tostring(q.rl), tostring(q.ql), tostring(q.safeL), tostring(q.zoneL), j))
+        end
+      end
+      j = j + 1
+    end
+    if moves > 0 then Report((TR"Quest Hubs: %d Quests gleich beim ersten Besuch angenommen"):format(moves)) end
+  end
+
+  -- 1.5.00041i (A371 4.4, R Review 3.3 Elwynn 99 und 3.7 Teldrassil 22): Schalter V11.ABGABE_NAH (Standard aus). Ist eine Quest
+  -- fertig (Annehmen und alle Ziele davor) und kommt die Route spaeter am Abgabe Ort vorbei (Umweg hoechstens ABG_YD, etwa 30 s),
+  -- wird dort abgegeben statt spaeter extra hinzulaufen. Allgemein, keine Quest Liste, hoechstens 150 Versuche
+  local ABG_YD = V11.ABGABE_NAH_YD or 210
+  local function AbgabeNah()
+    if not V11.ABGABE_NAH or opts.logOnly or opts.farm or #route < 4 then return end
+    local baseBad, copies, moves = Viol(route), 0, 0
+    local j = 3
+    while j <= #route do
+      local n = route[j]
+      local done = false
+      if n.kind == "T" and n.q and n.wx then
+        local q = n.q
+        local im = IndexMap(route)
+        local fertigAb = im[q.A] or 0
+        for _, o in ipairs(q.objNodes or {}) do if im[o] and im[o] > fertigAb then fertigAb = im[o] end end
+        local prev, nxt = route[j - 1], route[j + 1]
+        local gain = D(prev, n) + (nxt and (D(n, nxt) - D(prev, nxt)) or 0)
+        for k = fertigAb + 1, j - 2 do
+          local h, after = route[k], route[k + 1]
+          if copies >= 150 then break end
+          if h.wx and h.map == n.map then
+            local add = D(h, n) + (after and (D(n, after) - D(h, after)) or 0)
+            if add - gain <= ABG_YD and add <= ABG_YD * 1.5 then
+              copies = copies + 1
+              local r = {}
+              for p2 = 1, #route do if p2 ~= j then r[#r + 1] = route[p2] end; if p2 == k then r[#r + 1] = n end end
+              if Viol(r) <= baseBad then
+                for p2 = #route, 1, -1 do route[p2] = nil end
+                for p2, nd in ipairs(r) do route[p2] = nd end
+                moves, done = moves + 1, true
+                if ns.TestLog and moves <= 8 then ns.TestLog("RECHNEN", ("Abgeben in der Naehe: %s schon bei Stopp %d statt %d (Umweg %d yd)"):format(tostring(q.name), k + 1, j, math.floor(math.max(0, add)))) end
                 break
               end
             end
@@ -3708,7 +5611,70 @@ function ns.Optimize(targetLevel, done, opts)
       end
       j = j + 1
     end
-    if moves > 0 then Report((TR"Quest Hubs: %d Quests gleich beim ersten Besuch angenommen"):format(moves)) end
+    if moves > 0 then Report((TR"Abgeben in der Nähe: %d Quests früher abgegeben"):format(moves)) end
+  end
+
+  -- 1.5.00041n (A371 4.5 und 4.6, R Review "Ausflug Bremse", "Teilgebiet einmal"): Schalter V11.STADT_EINMAL (Standard aus).
+  -- Zwei getrennte Besuche derselben Hauptstadt in der Route (zb "Erforscht die Geissel von ..." annehmen, Rueckweg, spaeter
+  -- extra zum Abgeben hin) werden zu einem: erst den spaeteren Besuch an den frueheren haengen, sonst den frueheren an den
+  -- spaeteren. Nur wenn Reihenfolge, Vorquest, Level und Questlog passen (Viol wie beim Quest Hub), hoechstens 40 Versuche
+  local function StadtEinmal()
+    if not V11.STADT_EINMAL or opts.logOnly or opts.farm or #route < 6 or not ns.cityParent then return end
+    local function Besuche()
+      local v, i = {}, 1
+      while i <= #route do
+        local m = route[i].map
+        if m and ns.cityParent[m] and not route[i].hearth then
+          local j = i
+          while j + 1 <= #route and route[j + 1].map == m do j = j + 1 end
+          v[#v + 1] = { m = m, a = i, b = j }
+          i = j + 1
+        else
+          i = i + 1
+        end
+      end
+      return v
+    end
+    local base, tries, moves = Viol(route), 0, 0
+    local again = true
+    while again and tries < 40 do
+      again = false
+      local v = Besuche()
+      for x = 1, #v - 1 do
+        for y = x + 1, #v do
+          if v[x].m == v[y].m and tries < 40 then
+            tries = tries + 1
+            local A, B = v[x], v[y]
+            -- spaeteren Besuch an den frueheren haengen
+            local r = {}
+            for p2 = 1, A.b do r[#r + 1] = route[p2] end
+            for p2 = B.a, B.b do r[#r + 1] = route[p2] end
+            for p2 = A.b + 1, B.a - 1 do r[#r + 1] = route[p2] end
+            for p2 = B.b + 1, #route do r[#r + 1] = route[p2] end
+            local ok = Viol(r) <= base
+            if not ok then
+              -- frueheren Besuch an den spaeteren haengen
+              r = {}
+              for p2 = 1, A.a - 1 do r[#r + 1] = route[p2] end
+              for p2 = A.b + 1, B.b do r[#r + 1] = route[p2] end
+              for p2 = A.a, A.b do r[#r + 1] = route[p2] end
+              for p2 = B.b + 1, #route do r[#r + 1] = route[p2] end
+              ok = Viol(r) <= base
+            end
+            if ok then
+              for p2 = #route, 1, -1 do route[p2] = nil end
+              for p2, nd in ipairs(r) do route[p2] = nd end
+              moves = moves + 1
+              if ns.TestLog and moves <= 6 then ns.TestLog("RECHNEN", ("Stadt einmal: zwei Besuche von Karte %d zusammen (Stopps %d und %d)"):format(A.m, A.a, B.a)) end
+              again = true
+              break
+            end
+          end
+        end
+        if again then break end
+      end
+    end
+    if moves > 0 then Report((TR"Stadt einmal: %d Besuche zusammengelegt"):format(moves)) end
   end
 
   local zmPass, zmIter, zmMoves = 1, 0, 0
@@ -3768,10 +5734,14 @@ function ns.Optimize(targetLevel, done, opts)
     if zmMoves > 0 then Report((TR"Zonen zusammengelegt: %d Besuche verschoben"):format(zmMoves)) end
     if ns.dbgOrder then ns.dbgOrder("zonemerge", route) end
     pcall(StartFirst)
-    pcall(HubFirst)
+    pcall(StartHier)
+    hubA = true; pcall(HubFirst); hubA = false
+    pcall(AbgabeNah)
+    pcall(StadtEinmal)
     if ns.dbgOrder then ns.dbgOrder("startfirst", route) end
     pcall(KeepFirst)
     if ns.dbgOrder then ns.dbgOrder("keepfirst", route) end
+    if V11.ABGABE_BUENDEL and V11.Buendeln then pcall(V11.Buendeln, route, DRaw) end
     if (opts.speed or (fillGap and grindOK)) and not startLock then Later(GrindFill)
     elseif fillGap and not startLock then Later(GapHint)
     else Later(HearthPlan) end
@@ -3833,11 +5803,12 @@ function ns.Optimize(targetLevel, done, opts)
   local spots = {}
   local function BuildSpots(force)
   if (opts.speed or force) and ns.GrindList then
-    for ui in pairs(allowed) do
+    for ui in ns.P(allowed) do
       if not (ns.cityParent and ns.cityParent[ui]) then
         for _, g in ipairs(ns.GrindList(ui)) do
           local c, wx, wy = World(ui, g[1], g[2])
-          if c and reach[c] and g[4] and g[5] then
+          -- 1.5.00063 (A419): kein Grinden im verlassenen Startgebiet
+          if c and reach[c] and g[4] and g[5] and not ns.StartFlGesperrt(ui, g[1], g[2], L0) then
             table.insert(spots, { map = ui, x = g[1], y = g[2], wx = wx, wy = wy, cont = c, name = g[3] or TR"Mobs", lo = g[4], hi = g[5], n = g.n or 20, mob = g.mob,
               elite = EliteCamp(ui, g[1], g[2], 0) })
           end
@@ -3997,7 +5968,7 @@ function ns.Optimize(targetLevel, done, opts)
     -- fuers Protokoll: warum keine Quest ging (die haeufigsten Gruende)
     if ns.TestLog then
       local list = {}
-      for r, n in pairs(ns.optWhy or {}) do list[#list + 1] = { r, n } end
+      for r, n in ns.P(ns.optWhy or {}) do list[#list + 1] = { r, n } end
       table.sort(list, function(a, b) return a[2] > b[2] end)
       local t = {}
       for i2 = 1, math.min(4, #list) do t[#t + 1] = list[i2][1] .. " " .. list[i2][2] end
@@ -4203,6 +6174,61 @@ function ns.Optimize(targetLevel, done, opts)
   ------------------------------------------------------------
   HearthPlan = function()
     V11.Stage(myGen, 96, 96, 1, 1)
+    -- 1.5.00021 (A134 1, A135 S 01:11: Flugpunkte gehoeren immer in die Route, Fehler): Flugmeister der Zonen der Route,
+    -- die du noch nicht hast, kommen als Schritt "Flugpunkt holen" rein, wenn der Umweg kleiner ist als der Nutzen.
+    -- Nutzen = V11.FP.BASE_S (spaetere Abschnitte, der Flugpunkt bleibt) plus je lange Strecke dieser Route, die nahe am
+    -- Flugmeister beginnt oder endet, V11.FP.PER_USE_S. Hoechstens V11.FP.MAX_S Umweg. Schalter ns.FP_HOLEN = false = alt
+    if ns.FP_HOLEN ~= false and ns.FlightMasters and #route >= 2 and not opts.gold and not opts.farm then
+      local FPV = V11.FP
+      local maps, seen, added = {}, {}, 0
+      for _, n in ipairs(route) do if n.map then maps[n.map] = true end end
+      -- 1.5.00057 (A411 reise_pruef basis20_00049: Orgrimmar, Sturmwind, Eisenschmiede, Donnerfels in fast jedem Lauf verpasst):
+      -- Flugmeister der Hauptstaedte gehoeren zur Zone darum herum. Die Route rechnet Stadt Knoten oft auf der Zonen Karte, die
+      -- Hauptstadt Karte war dann nie in maps. V11.FP.STADT = false: wie bisher
+      if FPV.STADT ~= false then
+        for city, parent in ns.P(ns.cityParent or {}) do if maps[parent] then maps[city] = true end end
+      end
+      local known = ns.simKnownFP or (ns.db and ns.db.knownFP) or {}
+      local R2, LEG = FPV.R_YD * FPV.R_YD, FPV.LEG_YD
+      local function Near(a, f) return a and a.cont == f.cont and a.wx and ((a.wx - f.wx) ^ 2 + (a.wy - f.wy) ^ 2) <= R2 end
+      for m in ns.P(maps) do
+        local okF, list = pcall(ns.FlightMasters, m)
+        for _, e in ipairs(okF and type(list) == "table" and list or {}) do
+          local npc = e[6] or e.npc
+          if npc and not known[npc] and not seen[npc] and e[1] and e[2] and not ns.StartFlGesperrt(m, e[1], e[2], L0) then   -- 1.5.00066: kein Flugpunkt im verlassenen Startgebiet
+            seen[npc] = true
+            local c, wx, wy = World(m, e[1], e[2])
+            if c then
+              local node = { q = GQ, kind = "F", map = m, x = e[1], y = e[2], wx = wx, wy = wy, cont = c, dur = 8, who = e[3], npc = npc }
+              -- spaetere Nutzung in dieser Route: lange Strecken, die nahe beim Flugmeister anfangen oder enden
+              local uses, prev = 0, start
+              for _, n in ipairs(route) do
+                Tick()
+                if prev and n.cont == prev.cont and n.wx and prev.wx then
+                  local d2 = (n.wx - prev.wx) ^ 2 + (n.wy - prev.wy) ^ 2
+                  if d2 >= LEG * LEG and (Near(prev, node) or Near(n, node)) then uses = uses + 1 end
+                end
+                prev = n
+              end
+              local worth = math.min(FPV.MAX_S, FPV.BASE_S + uses * FPV.PER_USE_S)
+              local p, cost = BestSpot(node, 1, #route + 1)
+              local det = p and cost and cost / speed
+              -- 1.5.00041s (A383 Sky Probe): Flugpunkt nur holen, wenn man davor schon auf diesem Kontinent ist (kein Schiff, Portal
+              -- oder Zeppelin extra nur fuer den Flugpunkt, Skyborne fuhr mit Level 3 nach Dalaran fuer Sturmwind)
+              local pv = p and (route[p - 1] or start)
+              -- 1.5.00057 (A411, S: Flugpunkte holen, wenn man vorbeikommt oder nah dran ist): Umweg bis V11.FP.NAH_S immer
+              if det and (det <= worth or det <= (FPV.NAH_S or 0)) and not (pv and pv.cont and pv.cont ~= node.cont) then
+                table.insert(route, p, node); added = added + 1
+                if ns.TestLog then ns.TestLog("RECHNEN", ("Flugpunkt %s: Umweg %d s, spart spaeter ca %d s bei %d Fluegen in dieser Route"):format(tostring(e[3]), math.floor(det), math.floor(worth), uses)) end
+              elseif det and ns.TestLog and det <= FPV.MAX_S * 3 then
+                ns.TestLog("RECHNEN", ("Flugpunkt %s nicht geholt: Umweg %d s, Nutzen nur ca %d s"):format(tostring(e[3]), math.floor(det), math.floor(worth)))
+              end
+            end
+          end
+        end
+      end
+      if added > 0 then Report((TR"Flugpunkte holen: %d am Weg"):format(added)) end
+    end
     local HS = 6948
     if not ns.Inns or #route < 3
       or (ns.Api.GetItemCount and ns.Api.GetItemCount(HS) == 0 and not (IsSpellKnown and IsSpellKnown(556))) then Later(VendorPlan); return end
@@ -4231,6 +6257,10 @@ function ns.Optimize(targetLevel, done, opts)
     end
     -- inn0, last0: bis Position last0 bringt der Ruhestein noch zum alten Bindepunkt inn0 (vor dem neuen Binden).
     -- So wird auch der erste Ruhestein genutzt: neue Charaktere sind am Startpunkt gebunden
+    local function StartGebietPunkt(p)
+      local sa = SAREA or (ns.db and ns.db.startArea)
+      return sa and p and p.cont == sa.cont and p.wx and ((p.wx - sa.wx) ^ 2 + (p.wy - sa.wy) ^ 2) <= sa.r2 * 2.25 or false
+    end
     local function Sim(inn, first, inn0, last0)
       local uses, save, ready, ready2, tt, prev = {}, 0, cdLeft, hasRecall and rcLeft or math.huge, 0, start
       for k, n in ipairs(route) do
@@ -4242,6 +6272,8 @@ function ns.Optimize(targetLevel, done, opts)
         -- Quests), und nur mit klarer Ersparnis (mind. 2 Min und ein Drittel vom Fussweg): die Luftlinie unterschaetzt
         -- Wege, knappe Faelle waren in echt langsamer. Allgemein, ohne Orte
         local inStart = n.q and n.q.startQ
+        -- 1.5.00041s (A389 b, S seit 1.3): Ruhestein nie zurueck ins Startgebiet (Bindepunkt im Startgebiet oder Ziel dort)
+        if to and V11.RUHE_NIE_START ~= false and StartGebietPunkt(to) then to = nil end
         if to and (canH or canR) and not n.hearth and n.kind ~= "B" and not inStart then
           local alt = CAST + DRaw(to, n) / speed
           if walk - alt > math.max(120, walk / 3) then
@@ -4267,6 +6299,10 @@ function ns.Optimize(targetLevel, done, opts)
         if not (m.bind and ns.WorldDist and (ns.WorldDist(bi, m.bind) or 999) < 60) then bi = nil; break end
       end
     end
+    if bi and ns.StartFlGesperrt(bi[1], bi[2], bi[3], L0) then
+      if ns.TestLog then ns.TestLog("RECHNEN", "Ruhestein: Bindepunkt liegt im Startgebiet, das ist verlassen, kein Ruhestein dorthin") end
+      bi = nil
+    end
     if bi then
       local c, wx, wy = World(bi[1], bi[2], bi[3])
       if c then table.insert(cands2, { map = bi[1], x = bi[2], y = bi[3], cont = c, wx = wx, wy = wy, name = (ns.db and ns.db.bindStart) and TR"Startpunkt" or TR"dein Bindepunkt", current = true }) end
@@ -4277,7 +6313,8 @@ function ns.Optimize(targetLevel, done, opts)
       local parent = ns.cityParent and ns.cityParent[inn.map]
       if zones[inn.map] or (parent and zones[parent]) then
         local c, wx, wy = World(inn.map, inn.x, inn.y)
-        if c then table.insert(cands2, { map = inn.map, x = inn.x, y = inn.y, cont = c, wx = wx, wy = wy, name = inn.name }) end
+        -- 1.5.00041t (A390): unter Level 6 kein neues Binden
+        if c and not (V11.START_HART and L0 < 6) and not ns.StartFlGesperrt(inn.map, inn.x, inn.y, L0) then table.insert(cands2, { map = inn.map, x = inn.x, y = inn.y, cont = c, wx = wx, wy = wy, name = inn.name }) end
       end
     end
     -- Startgebiet: dort nicht binden, erst nach der letzten Startquest (im naechsten Ort)
@@ -4300,11 +6337,33 @@ function ns.Optimize(targetLevel, done, opts)
         local detour = cost / speed
         score = Sim(inn, p, curInn, p - 1) - (detour + 15)
         -- binden normal nur bei ca 15 s Umweg; mehr nur, wenn der Ruhestein danach deutlich mehr spart
-        if detour > 15 and score < (detour - 15) * 3 + 120 then score = -1 end
+        -- 1.5.00021 (A129 d, beurteilung_routen 11: Bindeort selten aktiv geplant): mit ns.RUHE_AKTIV = true lohnt Binden
+        -- schon bei weniger Ersparnis (V11.HB2), auch mit etwas mehr Umweg. Standard aus, erst Sim Messung
+        local hb = V11.HBWerte()
+        if detour > hb.frei and score < (detour - hb.frei) * hb.fakt + hb.plus then score = -1 end
       end
       if not best or score > best.score then best = { inn = inn, score = score, p = p } end
     end
-    if not best or best.score < 120 then
+    -- 1.5.00041m (A371 4.3, R Review 4.3 "Ruhestein im zweiten Dorf", Schalter V11.RUHE_DORF2, Standard aus): ist der
+    -- Bindepunkt noch der Startpunkt, im ersten Gasthaus nach den Start Quests binden (hoechstens 60 s Umweg), auch wenn die
+    -- Rechnung das nicht lohnend findet, und den Ruhestein nicht mehr als Pendel zurueck zum Start einplanen
+    local ruheDorf2 = false
+    if V11.RUHE_DORF2 and curInn and ns.db and ns.db.bindStart and minP <= #route then
+      local pick
+      for _, inn in ipairs(cands2) do
+        if not inn.current then
+          local p, cost = BestSpot(inn, minP, #route + 1)
+          local d = cost / speed
+          if d <= 60 and (not pick or p < pick.p or (p == pick.p and d < pick.d)) then pick = { inn = inn, p = p, d = d } end
+        end
+      end
+      if pick then
+        best = { inn = pick.inn, score = math.max(best and best.score or 0, V11.HBWerte().min), p = pick.p }
+        ruheDorf2 = true
+        if ns.TestLog then ns.TestLog("RECHNEN", ("Ruhestein im zweiten Dorf: binden bei %s (Stopp %d, Umweg %d s)"):format(tostring(pick.inn.name), pick.p, math.floor(pick.d))) end
+      end
+    end
+    if not best or best.score < V11.HBWerte().min then
       -- Lohnt sich nicht fuer diese Route, aber du bleibst laut Plan noch laenger in dieser Zone und das
       -- Gasthaus liegt direkt am Weg (hoechstens ca 15 s Umweg): trotzdem binden, wie der Hinweis sagt
       local cur = ns.PlanNow and ns.PlanNow(L0)
@@ -4334,7 +6393,7 @@ function ns.Optimize(targetLevel, done, opts)
       first = best.p + 1
       last0 = best.p - 1
     end
-    local _, uses = Sim(inn, first, (not inn.current) and curInn or nil, last0)
+    local _, uses = Sim(inn, first, (not inn.current and not ruheDorf2) and curInn or nil, last0)
     local early = 0
     for k = #uses, 1, -1 do
       local to = uses[k].inn or inn
@@ -4380,7 +6439,7 @@ function ns.Optimize(targetLevel, done, opts)
     local midQ
     local function Mark()
       midQ = {}
-      for q in pairs(chosen) do
+      for q in ns.P(chosen) do
         local qq = byId[q]
         local tp = qq and qq.T and pos[qq.T]
         if tp then
@@ -4496,7 +6555,7 @@ function ns.Optimize(targetLevel, done, opts)
     local have = ns.BookCount and ns.BookCount() or 0
     -- Fahrplan: Buecher aus frueheren Abschnitten zaehlen als gesammelt und werden nicht nochmal geplant
     local simBooks = sim and (sim.books or {})
-    if simBooks then for _ in pairs(simBooks) do have = have + 1 end end
+    if simBooks then for _ in ns.P(simBooks) do have = have + 1 end end
     local _, cls = UnitClass("player")
     local mage = cls == "MAGE"
     local bookXP = ns.db.bookXP or math.floor((ns.MobXP and ns.MobXP(L0) or 100) * 4)
@@ -4596,7 +6655,7 @@ function ns.Optimize(targetLevel, done, opts)
     local trainers = {}
     for _, t in ipairs(spells and ns.Trainers(cls) or {}) do
       local c, wx, wy = World(t.map, t.x, t.y)
-      if c and reach[c] then table.insert(trainers, { map = t.map, x = t.x, y = t.y, wx = wx, wy = wy, cont = c, name = t.name, id = t.id }) end
+      if c and reach[c] and not ns.StartFlGesperrt(t.map, t.x, t.y, L0) then table.insert(trainers, { map = t.map, x = t.x, y = t.y, wx = wx, wy = wy, cont = c, name = t.name, id = t.id }) end
     end
     if #trainers > 0 then
     local trained = run.trained
@@ -4662,7 +6721,7 @@ function ns.Optimize(targetLevel, done, opts)
         -- nicht erst wenn die Route spaeter mal vorbeikommt
         if lv <= EARLY_TRAINER_LVL then
           for _, t in ipairs(trainers) do
-            if n.cont == t.cont then
+            if n.cont == t.cont and not ns.StartFlGesperrt(t.map, t.x, t.y, lv) then
               local dd = DRaw(n, t)
               if dd <= EARLY_TRAINER_YD and (not best or dd < best.d) then
                 local nxt = route[k + 1]
@@ -4676,7 +6735,7 @@ function ns.Optimize(targetLevel, done, opts)
           Tick()
           local prev, nxt = route[p - 1], route[p]
           for _, t in ipairs(trainers) do
-            if prev.cont == t.cont then
+            if prev.cont == t.cont and not ns.StartFlGesperrt(t.map, t.x, t.y, lv) then
               -- echte Laufzeit: neue Zauber sind wichtig, die Zonenstrafe gilt hier nicht
               local cost = (DRaw(prev, t) + (nxt and (DRaw(t, nxt) - DRaw(prev, nxt)) or 0)) / speed
               -- 1.4c (P155, M6): Lehrer mit Ruf Rabatt (ab wohlwollend, beim letzten Besuch live gelesen) bevorzugt,
@@ -4767,7 +6826,7 @@ function ns.Optimize(targetLevel, done, opts)
     local best, bd
     for _, inn in ipairs(ns.Inns()) do
       local c, wx, wy = World(inn.map, inn.x, inn.y)
-      if c and reach[c] then
+      if c and reach[c] and not ns.StartFlGesperrt(inn.map, inn.x, inn.y, L0) then   -- 1.5.00066 (A422 2): Feierabend Gasthaus nicht im verlassenen Startgebiet
         local node = { map = inn.map, x = inn.x, y = inn.y, wx = wx, wy = wy, cont = c }
         local d = D(last, node)
         if not bd or d < bd then best, bd = { node = node, name = inn.name }, d end
@@ -4784,6 +6843,7 @@ function ns.Optimize(targetLevel, done, opts)
     -- letzte Phase: ab hier kein Freigeben mehr (der Rueckruf am Ende startet zb den naechsten Abschnitt,
     -- Fenster werden neu gezeichnet, dort darf nichts mitten drin anhalten)
     coActive = false
+    if ns.FOLGE and not special then route = V11.FolgeOrdnen(route, GQ) end   -- 1.5.00089 (A471 Folge Modus)
     if ns.dbgOrder then ns.dbgOrder("finish", route) end
     -- Sicherung: Abgabe nie vor einem Ziel (oder dem Annehmen) der gleichen Quest. Hat eine Verschiebung
     -- das doch so gelegt, kommt die Abgabe direkt hinter das letzte Ziel.
@@ -4798,7 +6858,7 @@ function ns.Optimize(targetLevel, done, opts)
           end
         end
         local moved = false
-        for q, pt in pairs(posT) do
+        for q, pt in ns.P(posT) do
           local lo = lastOf[q]
           if lo and lo > pt then
             if ns.dbgHook then ns.dbgHook("tfix", q.name, q.id, pt, lo, route[lo].kind, route[lo].obj, route[lo].pre, q.inLog) end
@@ -4858,22 +6918,29 @@ function ns.Optimize(targetLevel, done, opts)
     -- XP der Abgaben mit dem Level vom Anfang. Ueber viele Level (zb 40 bis 48) ist das zu viel, eine Quest kam so bei
     -- Level 41 mit Questlevel 45 dran. Hier mit dem Level, das an dieser Stelle wirklich erreicht ist
     local gdF, highQL = GroupGap() - GroupLoose(), 0
+    local fr = { spaet = {}, n = V11.logN, sagt = 0 }
     for _, n in ipairs(route) do
       local L = LevelAt(total)
       -- Mindestlevel nicht erreicht? (sollte selten sein) dann Quest weglassen
       if n.kind == "A" and n.q.rl > math.floor(L) then dropped[n.q] = true end
-      if n.kind == "A" and n.q.ql and not n.q.special and not dropped[n.q] and n.q.ql - 3 + gdF > math.floor(L) then
-        dropped[n.q] = true; highQL = highQL + 1
-        if ns.TestLog and highQL <= 3 then ns.TestLog("PLAN", ("Quest %s ausgelassen: Questlevel %d, an dieser Stelle erst Level %d"):format(tostring(n.q.name), n.q.ql, math.floor(L))) end
+      if n.kind == "A" and n.q.ql and not n.q.special and not dropped[n.q] and not fr.spaet[n.q] and n.q.ql - 3 + gdF > math.floor(L) then
+        if V11.Frueh(n, route[_ + 1], prev, L, fr, DRaw) then fr.spaet[n.q] = true else dropped[n.q] = true end; highQL = highQL + 1
+        if ns.TestLog and highQL <= 3 then ns.TestLog("PLAN", ("Quest %s %s: Questlevel %d, an dieser Stelle erst Level %d"):format(tostring(n.q.name), fr.spaet[n.q] and "jetzt annehmen, spaeter erledigen" or "ausgelassen", n.q.ql, math.floor(L))) end
       end
       -- 19.31 (Realitaets Regel): Questlevel plus 3 nur, wenn alle Gegner hoechstens plus 2 sind, mit dem Level hier
-      if n.kind == "A" and n.q.ql and n.q.mobMax and not dropped[n.q] and not n.q.inLog and (n.q.special or n.q.ql - 2 + gdF > math.floor(L)) and n.q.mobMax - 2 + gdF > math.floor(L) then
-        dropped[n.q] = true; highQL = highQL + 1
-        if ns.TestLog and highQL <= 3 then ns.TestLog("PLAN", ("Quest %s ausgelassen: Questlevel %d und Gegner %d, an dieser Stelle erst Level %d"):format(tostring(n.q.name), n.q.ql, n.q.mobMax, math.floor(L))) end
+      if n.kind == "A" and n.q.ql and n.q.mobMax and not dropped[n.q] and not fr.spaet[n.q] and not n.q.inLog and (n.q.special or n.q.ql - 2 + gdF > math.floor(L)) and n.q.mobMax - ns.FoeUpOr(2) + gdF > math.floor(L) then
+        if V11.Frueh(n, route[_ + 1], prev, L, fr, DRaw) then fr.spaet[n.q] = true else dropped[n.q] = true end; highQL = highQL + 1
+        if ns.TestLog and highQL <= 3 then ns.TestLog("PLAN", ("Quest %s %s: Questlevel %d und Gegner %d, an dieser Stelle erst Level %d"):format(tostring(n.q.name), fr.spaet[n.q] and "jetzt annehmen, spaeter erledigen" or "ausgelassen", n.q.ql, n.q.mobMax, math.floor(L))) end
       end
       -- 19.31: Elite Gegner allein mindestens 2 Level unter dir, auch mit dem Level, das hier wirklich erreicht ist
-      if n.kind == "A" and n.q.eliteL and not dropped[n.q] and not n.q.inLog and n.q.eliteL > math.floor(L) then
+      -- 1.5.00011 (A088): auch fuer Quests, die schon im Log stehen (vorher nie geprueft: ein Elite Ziel aus dem Log wurde
+      -- allein geplant). Die Quest bleibt im Log, nur ihr Ziel kommt erst, wenn das Level reicht
+      if ns.ELITE_FIX ~= false and n.kind == "O" and n.q.inLog and n.q.eliteL and not dropped[n.q] and n.q.eliteL > math.floor(L) then
         dropped[n.q] = true; highQL = highQL + 1
+        if ns.TestLog and highQL <= 3 then ns.TestLog("PLAN", ("Quest %s (im Log) Ziel ausgelassen: Elite Gegner Level %d, an dieser Stelle erst Level %d"):format(tostring(n.q.name), n.q.eliteMob or 0, math.floor(L))) end
+      end
+      if n.kind == "A" and n.q.eliteL and not dropped[n.q] and not fr.spaet[n.q] and not n.q.inLog and n.q.eliteL > math.floor(L) then
+        if V11.Frueh(n, route[_ + 1], prev, L, fr, DRaw) then fr.spaet[n.q] = true else dropped[n.q] = true end; highQL = highQL + 1
         if ns.TestLog and highQL <= 3 then ns.TestLog("PLAN", ("Quest %s ausgelassen: Elite Gegner Level %d, an dieser Stelle erst Level %d"):format(tostring(n.q.name), n.q.eliteMob or 0, math.floor(L))) end
       end
       -- 19.33c (Absprache elite_8917): "Unterwegs sammeln" vor dem Annehmen (n.pre) steht in der Reihenfolge VOR dem
@@ -4888,16 +6955,23 @@ function ns.Optimize(targetLevel, done, opts)
       -- Questlevel plus 3. Hier jedes Kill Ziel mit dem Level, das an dieser Stelle wirklich erreicht ist: hoechstens
       -- V11.FOE_KILL_UP ueber dir (Gruppe wie oben ueber gdF). Gilt auch fuer besondere Ziele, nicht fuer Quests im Log
       if n.kind == "O" and n.mobL and n.npcs and not n.buyAt and n.q and not dropped[n.q] and not n.q.inLog
-        and n.mobL - V11.FOE_KILL_UP + gdF > math.floor(L) then
+        and n.mobL - ns.FoeUpOr(V11.FOE_KILL_UP) + gdF > math.floor(L) then
         dropped[n.q] = true; highQL = highQL + 1
         if ns.TestLog and highQL <= 3 then ns.TestLog("PLAN", ("Quest %s ausgelassen: Ziel Gegner Level %d, an dieser Stelle erst Level %d"):format(tostring(n.q.name), n.mobL, math.floor(L))) end
+      end
+      -- 1.5.00030 (A240 2): Quest im Log, Kampf Ziel noch zu hoch: Ziel und Abgabe warten auf einen spaeteren Abschnitt, die Quest
+      -- bleibt im Log (wie Elite im Log oben). Vorher wurde so ein Ziel sofort geplant (Gegner Regel galt nur ausserhalb vom Log)
+      if (V11.FRUEH ~= false and not ns.FRUEH_AUS) and n.kind == "O" and n.q and n.q.inLog and n.npcs and not n.buyAt and not dropped[n.q]
+        and ((n.q.ql and n.q.ql - 3 + gdF > math.floor(L)) or (n.mobL and n.mobL - ns.FoeUpOr(V11.FOE_KILL_UP) + gdF > math.floor(L))) then
+        dropped[n.q] = true; highQL = highQL + 1
+        if ns.TestLog and highQL <= 3 then ns.TestLog("PLAN", ("Quest %s (im Log) Ziel spaeter: Questlevel %s, Gegner %s, an dieser Stelle erst Level %d"):format(tostring(n.q.name), tostring(n.q.ql), tostring(n.mobL), math.floor(L))) end
       end
       if n.kind == "A" and n.q and not dropped[n.q] and PreDropped(n.q) then dropped[n.q] = true end
       if n.kind == "A" and n.q and n.q ~= GQ and not dropped[n.q] and PreNotYet(n.q) then
         dropped[n.q] = true; preLate = preLate + 1
         if ns.TestLog and preLate <= 3 then ns.TestLog("PLAN", ("Quest %s erst im naechsten Abschnitt: Abgabe der Vorquest steht nicht davor"):format(tostring(n.q.name))) end
       end
-      if not dropped[n.q] then
+      if not dropped[n.q] and not (fr.spaet[n.q] and n.kind ~= "A") then
         local walk = DRaw(prev, n) / speed
         -- Reise mit Schiff oder Zeppelin? Dann eigenen Schritt am Abfahrtshafen
         if prev.cont and n.cont and ns.TravelBest and not n.hearth then
@@ -4972,7 +7046,8 @@ function ns.Optimize(targetLevel, done, opts)
         end
         local act = { k = n.kind, qid = n.q.id, quest = n.q.name, who = n.who, obj = n.obj, count = n.count, npcs = n.npcs, pts = n.pts,
           item = n.item, pre = n.pre and not acceptedQ[n.q] or nil, guess = n.guess, npc = n.npc, buyAt = n.buyAt,
-          srcItem = n.srcItem, srcFor = n.srcFor, mob = n.mob, bagItem = n.bagItem }
+          srcItem = n.srcItem, srcFor = n.srcFor, mob = n.mob, bagItem = n.bagItem,
+          objGeber = n.objGeber, startItem = n.startItem, startArt = n.startArt, startDrop = n.startDrop, dropN = n.dropN }
         if n.kind == "O" then act.foe, act.foeA = n.mobL, n.areaL; act.pdur = n.raw end -- 19.13: Gegner Level am Ziel
         act.foeMax = n.foeMax -- 1.5a (Q2)
         -- 19.31: Questlevel und hoechster Gegner der Quest fuer die Pruefung beim Annehmen (Realitaets Regel)
@@ -4982,13 +7057,14 @@ function ns.Optimize(targetLevel, done, opts)
         -- 19.32 (Pruefer 02:45 Hinweis 1): auch wenn der Plan in der Gruppe gerechnet wurde (dann ohne eliteL), damit die
         -- Pruefung beim Ankommen greift, wenn du danach allein weiter spielst. In der Gruppe prueft sie nicht
         if (n.kind == "A" or n.kind == "O") and n.q and (n.q.eliteL or n.q.eliteMob) then act.eliteM = n.q.eliteMob end
-        if n.kind == "A" then acceptedQ[n.q] = true end
+        if n.kind == "A" then acceptedQ[n.q] = true; fr.n = fr.n + 1 end
+        if n.kind == "T" then fr.n = fr.n - 1 end
         if n.q and n.q.otherCls and (n.kind == "A" or n.kind == "O" or n.kind == "T") then act.cls, act.forName = n.q.otherCls, n.q.forName end
         if n.kind == "A" and n.q.buy then act.buy = n.q.buy end
         -- 19.17: eigene Stelle vom Questgeber (ein Schritt fasst bis 25 Yards zusammen, der Pfeil soll zum richtigen NPC)
         if n.kind == "A" or n.kind == "T" then act.imap, act.ix, act.iy = n.map, n.x, n.y end
         if n.kind == "K" then act.book, act.quest, act.note = n.book, n.who, n.note end
-        if n.kind == "B" or n.kind == "H" or n.kind == "V" or n.kind == "L" then
+        if n.kind == "B" or n.kind == "H" or n.kind == "V" or n.kind == "L" or n.kind == "F" then
           act.quest, act.imap, act.ix, act.iy, act.buy = n.who, n.map, n.x, n.y, n.buy
           act.trainer, act.tlvl = n.trainer, n.tlvl
           act.cls, act.forName = n.cls, n.forName
@@ -5187,6 +7263,8 @@ function ns.Optimize(targetLevel, done, opts)
       for _, bf in ipairs(buffs0) do bl[#bl + 1] = ("%s %.0f %% noch %d Min"):format(bf.kind, bf.pct * 100, math.floor((bf.left or 0) / 60)) end
       ns.TestLog("RECHNEN", ("Ruhebonus eingerechnet %d von %d XP, Buffs %d XP (%s)"):format(math.floor(rested0 - rlF), math.floor(rested0), buffXP, #bl > 0 and table.concat(bl, ", ") or "keine"))
     end
+    pcall(V11.PreGuard, steps, complete)
+    pcall(V11.AttWhy, L0, complete, steps, sim)
     local opt = {
       steps = steps, idx = 1, created = time and time() or 0,
       from = L0, to = LevelAt(total), target = targetLevel, quests = quests, sec = t,
@@ -5196,8 +7274,10 @@ function ns.Optimize(targetLevel, done, opts)
     -- (das gab "4 Std Grinden" auf Level 1), sondern kurz warten und nochmal rechnen.
     local special = opts.gold or opts.rep or opts.logOnly or opts.gearQ or opts.endInn
     local nDone = 0
-    for _ in pairs(complete) do nDone = nDone + 1; if nDone > 3 then break end end
-    if not sim and not special and L0 <= 3 and nDone <= 3 and quests < 3 and #cands < 6 and (ns.waitQuestie or 0) < 12 then
+    for _ in ns.P(complete) do nDone = nDone + 1; if nDone > 3 then break end end
+    -- 1.5.00064 (basis60b_00062 Skyborne 854581 noroute L2,5): hat die Startgebiet Regel die Quests weggenommen, ist Questie
+    -- bereit, nicht warten (sonst 12 Mal Warte auf Questie und dann keine Route), sondern grinden wie sonst
+    if not sim and not special and flWeg == 0 and L0 <= 3 and nDone <= 3 and quests < 3 and #cands < 6 and (ns.waitQuestie or 0) < 12 then
       busy = false
       ns.waitQuestie = (ns.waitQuestie or 0) + 1
       Report(TR"Questie ist noch nicht bereit, die Route wartet kurz und rechnet dann.")
@@ -5267,6 +7347,8 @@ function ns.Optimize(targetLevel, done, opts)
       -- Level up, Rechnung von vorher): sie kommt ins Level Profil, die Zusatz Route bleibt
       parked = ns.ProfileParkLevel(opt)
     end
+    if ns.ABSPIEL and not special and not sim and not parked then V11.AbspielVersuch(opt, "Rechnung")   -- 1.5.00093 (A483)
+    elseif ns.ABSPIEL then V11.AbspielLog("nicht", ("feste Liste nicht gesetzt: special %s, sim %s, parked %s"):format(tostring(special), tostring(sim), tostring(parked))) end
     if ns.db and not parked then ns.db.opt = opt end
     if ns.db and not parked and ns.db.profileCur == "extra" and ns.OptFarStart then pcall(ns.OptFarStart, opt) end
     -- frueher: XP pro Stunde je Stufe gemerkt (gab falsche Werte am Regler), jetzt feste Werte aus der Simulation
@@ -5310,6 +7392,28 @@ function ns.Optimize(targetLevel, done, opts)
     if gained < xpNeed and not opts.all and not opts.speed and not opts.gold and not opts.logOnly and not opts.endInn and not opts.rep and not opts.gearQ then
       Report((TR"Mit Quests allein fehlen noch ca %d XP bis Level %d. Danach rechnet die Route den nächsten Abschnitt."):format(xpNeed - gained, targetLevel))
     end
+    -- 1.5.00121: XP fehlt und das echte Questlog ist voll: Schritt Questlog aufraeumen vorne in die Route
+    if V11.LOG_AUFR and not SIMLATE and not parked and gained < xpNeed and not (opts.gold or opts.rep or opts.logOnly or opts.gearQ or opts.group or opts.split or opts.mirror)
+       and ns.LogMax and ns.LogCleanup and ns.db and ns.db.opt == opt then
+      local nReal = 0
+      for _ in ns.P(ns.logProgress or {}) do nReal = nReal + 1 end
+      if nReal >= ns.LogMax() - 1 then
+        local okL, list = pcall(ns.LogCleanup)
+        if okL and type(list) == "table" and #list > 0 then
+          local map = ns.PlayerMap and ns.PlayerMap()
+          local pos = map and C_Map.GetPlayerMapPosition(map, "player")
+          if pos then
+            local px, py = pos:GetXY()
+            local _, wx, wy = World(map, px, py)
+            local act = { k = "V", logAufr = true, n = #list, quest = TR"Questlog", imap = map, ix = px, iy = py, since = time() }
+            local hint = (TR"Questlog voll: %d Quests lohnen sich nicht. Fenster: Ablehnen, dann geht die Route weiter"):format(#list)
+            table.insert(opt.steps, 1, { map = map, x = px, y = py, wx = wx, wy = wy, acts = { act }, t = 0, lvl = L0, ins = "logAufr", hint = hint })
+            opt.idx = 1
+            if ns.TestLog then ns.TestLog("SCHRITT", ("Questlog aufraeumen eingefuegt: Log %d von %d, %d Quests lohnen sich nicht, fehlen %d XP"):format(nReal, ns.LogMax(), #list, xpNeed - gained)) end
+          end
+        end
+      end
+    end
     -- 1.1 (P38): Karte und Fenster erst im naechsten Bild zeichnen, nicht im selben Bild wie das letzte Rechen Stueck
     if sim or not C_Timer then
       if ns.Draw then ns.Draw() end
@@ -5327,6 +7431,48 @@ function ns.Optimize(targetLevel, done, opts)
   -- 1.1 (P38, S 11:24): auch der erste Teil laeuft als Coroutine (vorher ohne, im selben Bild wie der Klick)
   Later(Phase1)
   return true
+end
+
+------------------------------------------------------------
+-- 1.5.00121 (A552, S 17:04): Questlog voll, XP fehlt: Fenster mit den Quests, die sich nicht lohnen.
+-- Ablehnen: genau diese abbrechen (nur nach Klick, nicht im Kampf), danach geht die Route weiter und rechnet neu.
+-- Nein: sie bleiben, Hinweis dass die Route so nicht weiter kann. ns.logVollOffen fuer die Sim (pagent druckt den Knopf).
+------------------------------------------------------------
+function ns.LogVollFrage(a, list)
+  if not (a and type(list) == "table" and #list > 0) then return end
+  local n = 0
+  for _ in ns.P(ns.logProgress or {}) do n = n + 1 end
+  local zeilen = {}
+  for k, q in ipairs(list) do
+    if k > 15 then zeilen[#zeilen + 1] = (TR"und %d weitere"):format(#list - 15); break end
+    zeilen[#zeilen + 1] = ("[%d] %s  |cffff9030%s|r"):format(q.level or 0, tostring(q.title or q.id), tostring(q.why or ""))
+  end
+  local text = (TR"Questlog voll (%d von %d). Ohne Platz kann die Route nicht weiter.\n\nDiese %d Quests lohnen sich nicht:\n%s\n\nAblehnen bricht genau diese ab."):format(
+    n, ns.LogMax and ns.LogMax() or 40, #list, table.concat(zeilen, "\n"))
+  local function Ja()
+    ns.logVollOffen = nil
+    if InCombatLockdown and InCombatLockdown() then
+      ns.Print(TR"Im Kampf geht das nicht. Nach dem Kampf kommt die Frage nochmal.")
+      a.shown = nil
+      return
+    end
+    local ab = 0
+    for _, q in ipairs(list) do
+      if ns.LogAbandonQuest and ns.LogAbandonQuest(q.id) then ab = ab + 1 end
+    end
+    ns.Print((TR"%d Quests abgelehnt, die Route rechnet weiter."):format(ab))
+    if ns.TestLog then ns.TestLog("QUEST", ("Questlog voll: Ablehnen, %d von %d abgebrochen"):format(ab, #list)) end
+    if ns.db then ns.db.stepChanged = nil end
+  end
+  local function Nein()
+    ns.logVollOffen = nil
+    a.nein = true
+    ns.Print(TR"Quests bleiben im Log. Mit vollem Questlog kann die Route so nicht weitergehen.")
+    if ns.TestLog then ns.TestLog("QUEST", ("Questlog voll: Nein, %d Quests bleiben"):format(#list)) end
+  end
+  ns.logVollOffen = { list = list, ja = Ja, nein = Nein }
+  if ns.TestLog then ns.TestLog("SCHRITT", ("Questlog voll: Frage gezeigt, Log %d, %d Quests lohnen sich nicht"):format(n, #list)) end
+  if ns.Confirm then ns.Confirm(text, TR"Ablehnen", Ja, TR"Nein", Nein) end
 end
 
 ------------------------------------------------------------
@@ -5459,6 +7605,61 @@ local function QStarter(id)
   return nil
 end
 
+-- 1.5.00004 (A010, Haenger Seed 805004, UE60K Durotar L59): "An Earnest Proposition" stand 8 mal bei Mokvar in der Route
+-- (8 IDs, gleicher Name, gleicher Geber, in den Daten ohne Klasse). Der Schritt wartete auf alle 8, das Spiel bietet aber
+-- nur die eigene an. Allgemein: Quests mit gleichem Namen, gleichem Geber, gleichen Zielen und nicht in einer Kette sind
+-- Zwillinge. Davon kommt nur eine in die Route (die im Log, sonst die kleinste ID). Welche das Spiel wirklich anbietet,
+-- erkennt ActDone beim Annehmen ueber den Namen (db.questTwin), dann zaehlt sie fuer die geplante.
+-- Klassenquests, feste, besondere Ziele und Quests im Log bleiben alle.
+ns.OPT_ZWILLING = { ON = true }
+function ns.OptTwinFilter(cands, Why)
+  local Z = ns.OPT_ZWILLING
+  if not (Z and Z.ON) or type(cands) ~= "table" then return 0 end
+  local groups = {}
+  for _, q in ipairs(cands) do
+    if q.id and not q.forced and not q.classQ and not q.special and not q.otherCls then
+      local nm, st = Q(q.id, "name"), QStarter(q.id)
+      if type(nm) == "string" and st then
+        local key = nm .. "|" .. st
+        local g = groups[key]
+        if not g then g = {}; groups[key] = g end
+        g[#g + 1] = q
+      end
+    end
+  end
+  local drop, n, ex = {}, 0, nil
+  for _, g in ns.P(groups) do
+    if #g > 1 then
+      local rep
+      for _, q in ipairs(g) do
+        if (q.inLog and not (rep and rep.inLog)) or (not rep) or (not q.inLog and not rep.inLog and q.id < rep.id) then rep = q end
+      end
+      for _, q in ipairs(g) do
+        -- dazu gleiches Quest Level: Teile einer Reihe mit gleichem Namen (zb Test of Lore) haben fast immer ein anderes,
+        -- und die Kette (Vor und Folgequest) haelt sie ohnehin auseinander
+        local okA, qlA = ns.OptQLvl(q.id)
+        local okB, qlB = ns.OptQLvl(rep.id)
+        local sameL = okA and okB and qlA ~= nil and qlA == qlB
+        if q ~= rep and not q.inLog and sameL and SameObjs(q.id, rep.id) and not ChainLinked(q.id, rep.id) then
+          drop[q] = rep.id; n = n + 1
+          if Why then Why(TR"gleiche Quest unter anderer ID") end
+          ex = ex or {}
+          if #ex < 12 then ex[#ex + 1] = ("%s %d statt %d"):format(tostring(Q(rep.id, "name")), rep.id, q.id) end
+        end
+      end
+    end
+  end
+  if n == 0 then return 0 end
+  local j = 0
+  for k = 1, #cands do
+    local q = cands[k]
+    if not drop[q] then j = j + 1; cands[j] = q end
+  end
+  for k = #cands, j + 1, -1 do cands[k] = nil end
+  if ns.TestLog then ns.TestLog("RECHNEN", ("Zwillinge: %d Quests mit gleichem Namen, Geber und Zielen nur einmal geplant: %s%s"):format(n, table.concat(ex or {}, ", "), n > 12 and " ..." or "")) end
+  return n
+end
+
 -- 19.11: kommt in der Route ab dem jetzigen Schritt noch eine Quest (annehmen, Ziel, abgeben)?
 local function RouteHasQuests()
   local o = ns.db and ns.db.opt
@@ -5484,7 +7685,7 @@ do
   local was = false
   local lf = CreateFrame("Frame")
   local acc = 0
-  lf:SetScript("OnUpdate", function(_, el)
+  local lfu = function(_, el)
     acc = acc + el
     if acc < 1 then return end
     acc = 0
@@ -5499,7 +7700,8 @@ do
       end
     end
     was = on
-  end)
+  end
+  lf:SetScript("OnUpdate", ns.MessOnUpdate and ns.MessOnUpdate(lfu) or lfu)   -- 1.5.00040 (A331 9): gemessen
 end
 local function LandedNear(a)
   -- ab wann zaehlt eine Landung: seit der Schritt zum ersten Mal geprueft wurde (in der Sitzung, GetTime)
@@ -5558,6 +7760,22 @@ local function ActDone(a)
     if not (pos and ns.WorldDist) then return false end
     local px, py = pos:GetXY()
     return (ns.WorldDist({ map, px, py }, { a.imap, a.ix, a.iy }) or 999) < 30
+  end
+  if a.k == "V" and a.logAufr then
+    -- 1.5.00121: Questlog aufraeumen: fertig, wenn wieder Platz ist oder nichts mehr aufzuraeumen
+    local n = 0
+    for _ in ns.P(ns.logProgress or {}) do n = n + 1 end
+    if ns.LogMax and n <= ns.LogMax() - (V11.LOG_AUFR_FREI or 3) then return true end
+    local okL, list = pcall(ns.LogCleanup or function() return {} end)
+    if okL and type(list) == "table" and #list == 0 then return true end
+    -- S 17:04 (A552): Fenster mit der Liste, Knopf Ablehnen (genau diese abbrechen) und Nein, einmal wenn der Schritt dran ist
+    local o = ns.db and ns.db.opt
+    local cur = o and o.steps and o.steps[o.idx or 1]
+    if not a.shown and not a.nein and cur and cur.acts and cur.acts[1] == a and okL and type(list) == "table" and ns.LogVollFrage and C_Timer then
+      a.shown = true
+      C_Timer.After(0.2, function() pcall(ns.LogVollFrage, a, list) end)
+    end
+    return false
   end
   if a.k == "V" and a.manual then
     -- selbst eingefuegt (Menue): erledigt, wenn du dort warst (Lehrer oder Haendler Fenster offen)
@@ -5701,7 +7919,7 @@ local function ActDone(a)
     if ns.BookStepDone then return ns.BookStepDone(a.book) and true or false end
     return ns.BookDone and ns.BookDone(a.book) or false
   end
-  if a.k == "E" then return ns.TourExplored and ns.TourExplored(a.map, a.x, a.y, a.name) or false end
+  if a.k == "E" then return ns.TourExplored and ns.TourExplored(a.map, a.x, a.y, a.name, a.area) or false end   -- 1.5.00041e: a.area
   local inLog = ns.logProgress and ns.logProgress[a.qid]
   if inLog == nil and ns.logProgress then local tw = Twin(a.qid); if tw then inLog = ns.logProgress[tw] end end
   if a.k == "A" then
@@ -5709,6 +7927,30 @@ local function ActDone(a)
     -- 20.3 (INF 13:14, Sascha: Feiertag Quests nur, wenn das Fest laeuft): Fest vorbei oder Fest Quests aus, die Quest
     -- steht aber noch in der Route: Annehmen wird uebersprungen statt zu warten
     if ns.IsEventQuestSkipped and ns.IsEventQuestSkipped(a.qid) then return true end
+    -- 1.5.00012 (A097 3, Haengt Liste p219: Annehmen wartet, Vorquest fehlt): Vorquest im Spiel nicht erledigt, der Geber
+    -- bietet die Quest nicht an. Einmal melden, Annehmen ueberspringen und neu rechnen (die Vorquest Wache plant dann
+    -- richtig). Erst 20 s nach dem Laden. Schalter ns.PRE_GUARD
+    if ns.PRE_GUARD ~= false and V11.PreMissing and GetTime and GetTime() - (ns.optLoadT or 0) > 20 then
+      local miss = V11.PreMissing(a.qid, Completed)
+      -- 1.5.00018 (warum_ps9 Seed 873112: 400 mal "Annehmen uebersprungen", 340 Rechnungen je Lauf): die Vorquest wird oft im
+      -- selben Schritt erst abgegeben (Annehmen Machtkristalle, Abgeben Machtkristalle, Annehmen Der Nordpylon). Steht die
+      -- Vorquest im Questlog oder als Schritt in der Route bis hier, wird gewartet, nicht uebersprungen
+      if miss and V11.PrePending(miss) then miss = nil end
+      if miss then
+        if not a.preSkip then
+          a.preSkip = true
+          if ns.TestLog then ns.TestLog("PLAN", ("Annehmen uebersprungen: %s, Vorquest %s nicht erledigt"):format(tostring(a.quest or a.qid), tostring(miss))) end
+          -- je Quest hoechstens alle 10 Min eine Rechnung (sonst plant die Route sie wieder ein und es geht im Kreis)
+          V11.preSkipAt = V11.preSkipAt or {}
+          local now = GetTime()
+          if now - (V11.preSkipAt[a.qid] or -9999) > 600 then
+            V11.preSkipAt[a.qid] = now
+            if C_Timer and ns.AutoOpt then C_Timer.After(2, function() ns.AutoOpt("auto") end) end
+          end
+        end
+        return true
+      end
+    end
     -- gleiche Quest unter anderer ID im Log (Questie kennt manche doppelt, zb je Volk)
     local nm = type(a.quest) == "string" and a.quest:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub(" %(.-%)$", "")
     if nm and nm ~= "" then
@@ -5719,7 +7961,7 @@ local function ActDone(a)
       local n1 = QStarter(a.qid)
       -- und die Quest im Log steht nicht selbst in der Route (sonst ist es eine eigene Quest, zb Teil 1 und Teil 2
       -- einer Kette mit gleichem Namen beim selben NPC, oder Rear Guard Patrol 356 und 99156: beide annehmen)
-      for id, q in pairs(ns.logProgress or {}) do
+      for id, q in ns.P(ns.logProgress or {}) do
         if q.title == nm and id ~= a.qid then
           local n2 = QStarter(id)
           if (not (n1 and n2) or n1 == n2) and not PlannedQ(id) and not ChainLinked(a.qid, id) and SameObjs(a.qid, id) then
@@ -5767,6 +8009,14 @@ local function ActDone(a)
         return true
       end
     end
+    return false
+  end
+  -- 1.5.00008: Drop Schritt fuer eine Item Start Quest: fertig, wenn das Item da ist, die Quest schon im Log, oder
+  -- wenn es nach den Kills oder der Zeit nicht kam (dann Merker db.dropMiss, ItemStart.lua)
+  if a.startDrop then
+    if inLog ~= nil or Completed(a.qid) then return true end
+    if a.item and ns.Api.GetItemCount and ns.Api.GetItemCount(a.item) >= 1 then if ns.DropGot then ns.DropGot(a) end return true end
+    if ns.DropMissed and ns.DropMissed(a) then return true end
     return false
   end
   -- Ziel
@@ -5844,7 +8094,7 @@ local function GroupHold(st, idx)
     elseif a.k == "O" and a.qid and a.qid > 0 and a.obj then
       -- Questziel: warten, bis der andere dieses Ziel auch voll hat (nur wer die Quest hat und sich meldet)
       local key = ObjKey(a.obj)
-      for who, g in pairs((ns.GroupAll and ns.GroupAll()) or ns.group or {}) do
+      for who, g in ns.P((ns.GroupAll and ns.GroupAll()) or ns.group or {}) do
         local q = g.quests and g.quests[a.qid]
         if q and not q.done and now0 - (g.seen or 0) < 300 then
           local o = ns.ObjFind(q.objs, key, function(t) return t end)
@@ -5857,7 +8107,7 @@ local function GroupHold(st, idx)
     end
   end
   local list = {}
-  for who in pairs(names) do table.insert(list, who) end
+  for who in ns.P(names) do table.insert(list, who) end
   if #list == 0 then st.waitSince = nil; return false end
   -- time() statt GetTime(): der Wert liegt in den gespeicherten Daten und muss einen PC Neustart ueberleben
   local now = time()
@@ -5910,8 +8160,14 @@ local lvlBlockAt = -999
 local KNAPP = { LOOK = 8, YD = 500, MAX = 6 }
 local foeBlockAt = -999 -- 19.13: Gegner am Ziel noch zu hoch, gleiche Regel
 local function Sync()
+  -- 1.5.00098 (A497): feste Startroute laden (einmal je Sitzung) und Stand merken
+  if V11.FestPruefen then pcall(V11.FestPruefen); pcall(V11.FestStand) end
   local opt = ns.db and ns.db.opt
   if not opt then return end
+  -- 1.5.00094 (A485/A486): Abspiel Liste auch auf einen Fahrplan, der nicht aus Finish kommt (erster Abschnitt aus dem
+  -- Fahrplan bis 60, Abschnitts Wechsel). Vorher griff die Liste erst ab der zweiten Rechnung (Elwynn ab Schritt 25 von 94)
+  if ns.ABSPIEL and not opt.abspiel and not opt.prof and not opt.tour and not opt.farm and not opt.repFarm
+    and not (ns.OptSpecial and ns.OptSpecial(opt)) then V11.AbspielVersuch(opt, "Sync") end
   -- zurueck geblaettert: nicht von selbst weiter (nach 5 Minuten ohne Klick geht es normal weiter)
   if opt.pin then
     local now = time and time() or 0
@@ -5945,6 +8201,13 @@ local function Sync()
       else
         local left = ns.HearthLeft and ns.HearthLeft() or 0
         if left > 60 then why = (TR"Ruhestein hat noch %d Min Abklingzeit"):format(math.ceil(left / 60)) end
+      end
+      -- 1.5.00096 (A488): bis 60 s Rest bleibt der Schritt, der Knopf wartet (ns.HearthStepNow gibt bis dahin nichts),
+      -- danach einmal neu zeichnen
+      if not why and V11.HearthWait(a) > 0 and not V11.hsUhr and C_Timer then
+        V11.hsUhr = true
+        if ns.TestLog then ns.TestLog("SCHRITT", ("Ruhestein Schritt wartet %d s auf Abklingzeit"):format(math.ceil(V11.HearthWait(a)))) end
+        C_Timer.After(V11.HearthWait(a) + 0.5, function() V11.hsUhr = nil; if ns.Draw then ns.Draw() end end)
       end
       local bi = ns.db.bindInn
       -- anderer Kontinent: WorldDist gibt nichts, das ist dann auch "woanders gebunden"
@@ -5982,7 +8245,7 @@ local function Sync()
   do
     local st = opt.steps[i]
     local nLog = 0
-    for _ in pairs(ns.logProgress or {}) do nLog = nLog + 1 end
+    for _ in ns.P(ns.logProgress or {}) do nLog = nLog + 1 end
     if st and not opt.mirror and ns.LogMax and nLog >= ns.LogMax() then
       local turnLeft = false
       -- nur Abgeben von Quests, die schon im Log sind (das macht Platz). Abgeben einer Quest, die hier erst
@@ -5997,6 +8260,11 @@ local function Sync()
         end
         if #drop > 0 then
           ns.Print((TR"Questlog voll (%d von %d): neue Quests hier lässt die Route aus. Mit Platz im Log kommen sie beim nächsten Abschnitt wieder."):format(nLog, ns.LogMax()))
+          if V11.LOG_VOLL_SPERRE and ns.db then
+            ns.db.logVollSperre = ns.db.logVollSperre or {}
+            for _, q in ipairs(drop) do ns.db.logVollSperre[q] = true end
+            if ns.TestLog then ns.TestLog("QUEST", ("Questlog voll: %d Quests gesperrt bis Platz im Log"):format(#drop)) end
+          end
           for _, q in ipairs(drop) do ns.OptDropQuest(q, TR"Questlog voll") end
           -- OptDropQuest hat schon neu abgeglichen
           return
@@ -6326,6 +8594,8 @@ function ns.OptStepText(s)
       table.insert(parts, (TR"%sAusloggen|r im Gasthaus bei %s (Ruhebonus)"):format(KC.L, a.quest or "?"))
       -- Forever: der Schlafsack zaehlt auch als Ruhezone (17.5, Wunsch Sascha: als Moeglichkeit nennen)
       if ns.HasSleepingBag and ns.HasSleepingBag() then table.insert(parts, TR"   oder statt Gasthaus: Schlafsack hinlegen und darin ausloggen") end
+    elseif a.k == "V" and a.logAufr then
+      table.insert(parts, (TR"%sQuestlog voll:|r %d Quests lohnen sich nicht (Fenster: Ablehnen oder Nein)"):format(KC.V, a.n or 0))
     elseif a.k == "V" and a.books then
       table.insert(parts, (TR"%sBücher abgeben|r bei %s"):format(KC.V, a.quest or TR"Bibliothekar"))
     elseif a.k == "V" and a.trainer then
@@ -6395,10 +8665,25 @@ function ns.OptStepText(s)
       table.insert(parts, (TR"%sIm Dungeon:|r %s"):format(KC.O, a.quest or "?"))
     elseif a.k == "O" and a.buyAt then
       table.insert(parts, (TR"%sKaufen|r bei %s: %s %s |cff9d9d9d(für %s)|r"):format(KC.V, a.buyAt, ObjShow(a) or "?", ns.OptCountText(a), a.quest or "?"))
+    elseif a.k == "O" and a.startDrop then
+      local mob = a.npcs and a.npcs[1] and N(a.npcs[1], "name") or TR"Mobs"
+      table.insert(parts, (TR"%s%s töten:|r %s kann droppen (%d von ca %d Kills), dann anklicken |cff9d9d9d(startet %s)|r"):format(KC.O, mob, ObjShow(a) or "?", a.kills or 0, a.dropN or 10, a.quest or "?"))
     elseif a.k == "O" and a.pre then
       table.insert(parts, (TR"%sUnterwegs sammeln:|r %s %s |cff9d9d9d(für %s, später)|r"):format(KC.O, ObjShow(a) or "?", ns.OptCountText(a), a.quest or "?"))
     elseif a.k == "O" then
-      table.insert(parts, ("%s%s|r %s"):format(KC.O, ObjShow(a) or a.quest or "?", ns.OptCountText(a)))
+      -- 1.5.00008 (Bonus): die Mobs hier koennen ein Item droppen, das eine Quest startet
+      local extra = ""
+      if ns.ITEM_START and ns.ITEM_START.BONUS == 1 and ns.dropStartByNpc and a.npcs then
+        for _, npc in ipairs(a.npcs) do
+          for _, b in ipairs(ns.dropStartByNpc[npc] or {}) do
+            if extra == "" and not Completed(b.qid) and not (ns.logProgress and ns.logProgress[b.qid]) then
+              local inm = (ns.Api.GetItemInfo and ns.Api.GetItemInfo(b.item)) or I(b.item, "name")
+              if inm then extra = (TR" |cff9d9d9d(nebenbei: %s kann droppen, startet eine Quest)|r"):format(inm) end
+            end
+          end
+        end
+      end
+      table.insert(parts, ("%s%s|r %s%s"):format(KC.O, ObjShow(a) or a.quest or "?", ns.OptCountText(a), extra))
     else
       local extra = ""
       if a.k == "A" and a.buy then
@@ -6526,15 +8811,19 @@ OptTargetRaw = function()
   local first
   for _, a in ipairs(s.acts) do if not ActDone(a) then first = a; break end end
   first = first or s.acts[1]
+  if first.startDrop and ns.DropStart then ns.DropStart(first) end
   local name
   if first.k == "P" then name = ns.ProfActText and ns.ProfActText(first, true) or TR"Farmen"
   elseif first.k == "L" then name = (TR"Ausloggen im Gasthaus bei %s"):format(first.quest or "?")
+  elseif first.k == "V" and first.logAufr then name = TR"Questlog aufräumen"
   elseif first.k == "V" and first.books then name = (TR"Bücher abgeben bei %s"):format(first.quest or TR"Bibliothekar")
   elseif first.k == "V" and first.trainer then name = (TR"Neue Zauber bei %s"):format(first.quest or TR"Lehrer")
   elseif first.k == "V" and first.buy then name = (TR"Einkaufen bei %s: %s"):format(first.quest or TR"Händler", first.buy)
   elseif first.k == "M" then name = (TR"Treffpunkt: Eingang %s"):format(first.quest or "?")
   elseif first.k == "V" then name = (TR"Taschen leeren bei %s"):format(ns.NpcName and ns.NpcName(first.npc, first.quest) or first.quest or TR"Händler")
   elseif first.k == "B" then name = (TR"Ruhestein binden bei %s"):format(first.quest or TR"Gastwirt")
+  elseif first.k == "H" and V11.HearthWait(first) > 0 then   -- 1.5.00096 (A488)
+    name = (TR"%s in %d s bereit"):format(first.recall and TR"Astraler Rückruf" or TR"Ruhestein", math.ceil(V11.HearthWait(first)))
   elseif first.k == "H" then name = first.recall and TR"Jetzt Astraler Rückruf" or TR"Jetzt Ruhestein benutzen"
   -- 20.2 (P2c): Farmen hat kein Level Ziel (vorher "bis Level 0.0")
   elseif first.k == "G" and first.farm then name = (TR"Gold farmen: %s"):format(first.obj or TR"Mobs")
@@ -6558,11 +8847,15 @@ OptTargetRaw = function()
   elseif first.tram and first.k == "O" then name = TR"Tiefenbahn: 5 Ratten mit der Flöte fangen\n|cff9d9d9dGleise beim Bahnsteig Eisenschmiede|r"
   elseif first.tram and first.k == "T" then name = TR"Tiefenbahn: bei Monty abgeben\n|cff9d9d9dBahnsteig Eisenschmiede, Flöte zurück|r"
   elseif first.k == "R" then name = (TR"%s nach %s nehmen%s"):format(first.kind or TR"Schiff", first.dest or "?", WaitText(first))
+  elseif first.k == "O" and first.startDrop then
+    name = (TR"%s töten: %s kann droppen"):format(first.npcs and first.npcs[1] and N(first.npcs[1], "name") or TR"Mobs", ObjShow(first) or "?")
   elseif first.k == "O" and first.buyAt then name = (TR"Kaufen bei %s: %s"):format(first.buyAt, ObjShow(first) or "?")
     if ns.FitTwo then name = ns.FitTwo(name) end
   elseif first.k == "O" then name = (TR"Ziel: %s"):format(ObjShow(first) or first.quest or "?")
     -- 18.6: hoechstens zwei Zeilen (lange Item Namen mit Herkunft)
     if ns.FitTwo then name = ns.FitTwo(name) end
+  elseif first.k == "A" and (first.startItem or first.bagItem) then name = first.who or "?"   -- 1.5.00007: Text sagt schon, was zu tun ist
+  elseif first.k == "A" and first.objGeber then name = (TR"%s anklicken und Quest annehmen"):format(first.who or "?")
   elseif first.k == "A" then name = (TR"Annehmen bei %s"):format(ns.NpcName and ns.NpcName(first.npc, first.who) or first.who or "?")
   else name = (TR"Abgeben bei %s"):format(ns.NpcName and ns.NpcName(first.npc, first.who) or first.who or "?") end
   if first.cls and (first.k == "A" or first.k == "O" or first.k == "T") then
@@ -7002,7 +9295,7 @@ local function SkipMemo(qid)
   if not (db and qid) then return end
   local L = UnitLevel("player") or 1
   if type(db.skipQ) ~= "table" then db.skipQ = {} end
-  for q, e in pairs(db.skipQ) do if type(e) ~= "table" or L >= (e.L or 0) + SKIP_LEVELS then db.skipQ[q] = nil end end
+  for q, e in ns.P(db.skipQ) do if type(e) ~= "table" or L >= (e.L or 0) + SKIP_LEVELS then db.skipQ[q] = nil end end
   db.skipQ[qid] = { L = L, t = time and time() or 0 }
 end
 local function SkipForget(qids)
@@ -7114,6 +9407,7 @@ end
 function ns.OptSkip()
   local opt = ns.db and ns.db.opt
   if not opt then return end
+  if ns.ABSPIEL and opt.abspiel then V11.FestAus("Schritt der festen Liste uebersprungen") end   -- 1.5.00107 (A512 1)
   local cur = opt.steps and opt.steps[opt.idx or 1]
   if cur and ns.MyWayAdd and StepDone(cur) then pcall(ns.MyWayAdd, cur, opt) end
   -- Quests, die in diesem Schritt angenommen werden sollten und nicht im Log sind: ihre Ziele, das Abgeben
@@ -7165,19 +9459,54 @@ end
 function ns.OptBusy() return busy end
 
 -- warum keine (oder wenige) Quests: auch mit /klg warum
+-- 1.5.00031 (A258 V8): kurzer Satz, warum eine Quest nicht in der Route ist (Deutsch, Englisch ueber ns.EN_T)
+if ns.EN_T then
+  local E = ns.EN_T
+  E["kommt mit Level %d, Gegner sind %d"] = E["kommt mit Level %d, Gegner sind %d"] or "comes at level %d, enemies are %d"
+  E["kommt mit Level %d"] = E["kommt mit Level %d"] or "comes at level %d"
+  E["Elite Gegner %d, kommt allein mit Level %d"] = E["Elite Gegner %d, kommt allein mit Level %d"] or "elite enemies %d, solo at level %d"
+  E["Elite Gegner %d, nur in der Gruppe"] = E["Elite Gegner %d, nur in der Gruppe"] or "elite enemies %d, group only"
+end
+function ns.OptWhyText(q)
+  if not q then return nil end
+  local w = q.why
+  if w == TR"Level noch zu tief" or q.logMob then
+    if q.eliteL then
+      if q.eliteL > 60 then return (TR"Elite Gegner %d, nur in der Gruppe"):format(q.eliteMob or q.eliteL) end
+      return (TR"Elite Gegner %d, kommt allein mit Level %d"):format(q.eliteMob or q.eliteL, q.eliteL)
+    end
+    local ab = math.max(q.mobCap or 0, (q.ql or 0) - 2, q.rl or 0)
+    if ab > 0 and q.mobMax then return (TR"kommt mit Level %d, Gegner sind %d"):format(ab, q.mobMax) end
+    if ab > 0 then return (TR"kommt mit Level %d"):format(ab) end
+  end
+  return w or TR"nicht eingeplant"
+end
+function ns.OptWhyOf(qid)
+  local k = ns.optKeep
+  if not k then return "aus", "ns.OPT_WHY_KEEP fehlt" end
+  if k.complete and k.complete[qid] then return "erledigt", "" end
+  if k.chosen and k.chosen[qid] then return "im Plan", "" end
+  local q = k.byId and k.byId[qid]
+  if q then return "Kandidat", tostring(q.why or "nicht gewaehlt") end
+  if k.whyQ and k.whyQ[qid] then return "Filter", tostring(k.whyQ[qid]) end
+  local okL, ql, rl = ns.OptQLvl and ns.OptQLvl(qid)
+  if okL and rl then return "Level", "ausserhalb Level Fenster, ab " .. tostring(rl) end
+  return "unbekannt", "nicht in den Quest Daten oder vor dem Filter raus"
+end
+
 function ns.OptWhyReport(nCands)
   local why = ns.optWhy
   if not why then ns.Print(TR"Noch keine Route gerechnet."); return end
   local lv = why[TR"passt vom Level"] or 0
   ns.Print((TR"Warum so wenig Quests: %d passen vom Level, %d kamen in die Auswahl."):format(lv, nCands or ns.optCands or 0))
   local list = {}
-  for k, v in pairs(why) do if k ~= TR"passt vom Level" then table.insert(list, { k, v }) end end
+  for k, v in ns.P(why) do if k ~= TR"passt vom Level" then table.insert(list, { k, v }) end end
   table.sort(list, function(a, b) return a[2] > b[2] end)
   for i = 1, math.min(6, #list) do ns.Print((TR"  %d raus: %s"):format(list[i][2], list[i][1])) end
   local ws = ns.optWhySel
   if ws and next(ws) then
     ns.Print(TR"Aus der Auswahl nicht genommen:")
-    for k, v in pairs(ws) do ns.Print(("  %d: %s"):format(v, k)) end
+    for k, v in ns.P(ws) do ns.Print(("  %d: %s"):format(v, k)) end
   end
   for _, l in ipairs(ns.optWhyDet or {}) do ns.Print("  |cff9d9d9d" .. l .. "|r") end
   if lv == 0 then ns.Print(TR"  Questie hat noch keine Daten geliefert. Keine Zeit Leveling Guide rechnet gleich nochmal.") end
@@ -7419,7 +9748,7 @@ function ns.OptDropQuest(qid, why)
   end
   if n > 0 then
     local nq = 0
-    for _ in pairs(drop) do nq = nq + 1 end
+    for _ in ns.P(drop) do nq = nq + 1 end
     ns.Print((TR"Quest %s: %d Schritte aus der Route genommen%s."):format(why or TR"abgebrochen", n, nq > 1 and (TR", mit %d Folgequests"):format(nq - 1) or ""))
     if ns.TestLog then ns.TestLog("QUEST", ("raus (%s) %d: %d Teile aus der Route, %d Quests"):format(tostring(why or "abgebrochen"), qid, n, nq)) end
     if ns.TestLogWhy then ns.TestLogWhy("Quest raus: " .. tostring(why or "abgebrochen")) end
@@ -7442,6 +9771,7 @@ do
       local cq = C_QuestLog and C_QuestLog.IsQuestFlaggedCompleted
       if cq and cq(qid) then return end
       if ns.LogQuestIDs then for _, id in ipairs(ns.LogQuestIDs()) do if id == qid then return end end end
+      if ns.ABSPIEL and V11.FestHatQuest(qid) then V11.FestAus(("Quest %d der festen Liste abgebrochen"):format(qid)) end   -- 1.5.00107 (A512 1)
       ns.OptDropQuest(qid)
     end)
   end)
@@ -7606,6 +9936,7 @@ do
       if not grp and ns.IsEliteQuest and ns.IsEliteQuest(qid) then return end
       ns.offRouteQ = ns.offRouteQ or {}
       ns.offRouteQ[qid] = true
+      ns._flOffAcc = true   -- 1.5.00078: Merker fuer Startgebiet kurz draussen (Abschweifen)
       ns.OffRouteReplan("angenommen ausserhalb der Route " .. qid)
     else
       ns.OffRouteReplan("abgegeben ausserhalb der Route " .. qid)
@@ -7686,7 +10017,10 @@ function ns.HearthStepNow()
   local o = ns.db and ns.db.opt
   local st = o and o.steps and o.steps[o.idx or 1]
   for _, a in ipairs(st and st.acts or {}) do
-    if a.k == "H" then return a, a.recall and "recall" or "hearth", a.quest end
+    if a.k == "H" then
+      if V11.HearthWait(a) > 0 then return nil end   -- 1.5.00096 (A488): erst nach der Abklingzeit
+      return a, a.recall and "recall" or "hearth", a.quest
+    end
   end
 end
 
@@ -7725,9 +10059,58 @@ function ns.AutoOptSoon()
   end)
 end
 
+-- 1.5.00013 (A100 2, A093 3: Ruckler und doppelte Rechnungen nach Tod und Zonenwechsel): automatische Anlaesse
+-- (force "auto") buendeln. Erst AUTO_BUNDLE_S warten, ob noch mehr kommt, hoechstens eine automatische Rechnung je
+-- AUTO_GAP_S, tot oder als Geist gar nicht (erst wieder lebendig). Von Hand und alle anderen Anlaesse wie bisher.
+-- Schalter ns.AUTO_ENTPRELL = false = alt
+V11.AUTO_BUNDLE_S, V11.AUTO_GAP_S = 2, 15
+function V11.AutoGate()
+  if ns.AUTO_ENTPRELL == false or not (C_Timer and GetTime) then return false end
+  V11.autoN = (V11.autoN or 0) + 1
+  -- 1.5.00015 (A111 2: "Abschnitt neu ab jetzt" ca 200 mal je Lauf, alle ueber AutoOpt "auto"): von wo kommt der Anlass?
+  if debugstack then
+    local st = debugstack(3, 2, 0) or ""
+    local t = {}
+    for f, l in st:gmatch("([%w_]+%.lua)%D+(%d+)") do t[#t + 1] = f .. ":" .. l end
+    local site = #t > 0 and table.concat(t, "<") or "?"
+    V11.autoSites = V11.autoSites or {}
+    V11.autoSites[site] = (V11.autoSites[site] or 0) + 1
+  end
+  if V11.autoPend then return true end
+  local now = GetTime()
+  local wait = math.max(V11.AUTO_BUNDLE_S, (V11.autoLast or -999) + V11.AUTO_GAP_S - now)
+  V11.autoPend = true
+  local dead0 = UnitIsDeadOrGhost and UnitIsDeadOrGhost("player")
+  local function Go()
+    if UnitIsDeadOrGhost and UnitIsDeadOrGhost("player") then C_Timer.After(3, Go) return end
+    V11.autoPend = nil
+    local n = V11.autoN or 1
+    V11.autoN = 0
+    V11.autoLast = GetTime()
+    V11.autoSum = (V11.autoSum or 0) + n - 1
+    if ns.TestLog and V11.autoSites then
+      local t = {}
+      for k, v in ns.P(V11.autoSites) do t[#t + 1] = k .. " x" .. v end
+      table.sort(t)
+      ns.TestLog("RECHNEN", "Auto Anlass von: " .. table.concat(t, ", "))
+      V11.autoSites = nil
+    end
+    if (n > 1 or dead0) and ns.TestLog then
+      ns.TestLog("RECHNEN", ("Anlaesse gebuendelt: %d automatische zu einer Rechnung%s, gespart bisher %d"):format(n, dead0 and " (nach Tod)" or "", V11.autoSum))
+    end
+    V11.autoGo = true
+    pcall(ns.AutoOpt, "auto")
+    V11.autoGo = nil
+  end
+  C_Timer.After(wait, Go)
+  return true
+end
 function ns.AutoOpt(force)
   local db = ns.db
   if not db or busy or db.paused then return end
+  -- 1.5.00028 (A203): Questen beendet (Max Level): keine Leveling Rechnung
+  if ns.QuestsOff and ns.QuestsOff() then return end
+  if force == "auto" and not V11.autoGo and V11.AutoGate() then return end
   -- 20.3k (S Test 20.3g Punkt 22, Log J4): laeuft eine Zusatz Route (Dungeon, Ruf, Ausruestung, Farmen, Tour), rechnet
   -- die Leveling Route nur auf Klick "Neu rechnen" (force "hand") neu. Automatische Anlaesse (Einstellung, Level, leer,
   -- Questie spaet) lassen die Zusatz Route laufen, bis sie fertig ist oder du sie beendest
@@ -7766,7 +10149,7 @@ function ns.AutoOpt(force)
     if hand then
       if o.prof and ns.ProfPlan and ns.ProfStart and type(db.profLastOpt) == "table" and next(db.profLastOpt) then
         local po = {}
-        for k, v in pairs(db.profLastOpt) do po[k] = v end
+        for k, v in ns.P(db.profLastOpt) do po[k] = v end
         ns.Print(TR"Farm Route wird neu gerechnet ...")
         ns.ProfPlan(po, function(r)
           if r and r.steps and #r.steps > 0 then ns.ProfStart(r) else ns.Print(TR"Keine Farmroute gefunden, die bisherige bleibt.") end
@@ -7828,7 +10211,12 @@ function ns.AutoOpt(force)
       if ns.planBuilding then return end
       if force == "section" then ns.PlanSectionLive(); return end
       -- automatischer Anlass: nur den Abschnitt live neu (zB Haendler frueher), nie den ganzen Plan
-      if auto then if fin then ns.PlanNext() else ns.PlanSectionLive("auto") end return end
+      if auto then
+        if fin then
+          ns.PlanNext()
+        else ns.PlanSectionLive("auto") end
+        return
+      end
       -- 20.1 (P7): von Hand neu, waehrend eine Zusatz Route lief: der Plan wird neu gerechnet (vorher ging es hier
       -- einen Abschnitt weiter, die Leveling Route war dann nicht mehr da, wo du warst)
       -- 1.1 (S Log L14.5): von Hand nur den laufenden Abschnitt ab hier neu, der Plan bis 60 bleibt (so steht es auch in
@@ -7893,7 +10281,7 @@ function ns.AutoOpt(force)
         and (ns.restRetry or 0) < V11.REST_RETRY_MAX then
         ns.restRetry = (ns.restRetry or 0) + 1
         ns.restTried = ns.restTried or {}
-        for qid in pairs(ns.optRestChunk) do ns.restTried[qid] = true end
+        for qid in ns.P(ns.optRestChunk) do ns.restTried[qid] = true end
         ns.optRestChunk = nil
         if ns.TestLog then ns.TestLog("RECHNEN", ("Nach 60 Stueck ohne Schritte, naechstes Stueck (Versuch %d)"):format(ns.restRetry)) end
         V11.restRetryNow = true
@@ -7910,7 +10298,9 @@ function ns.AutoOpt(force)
         return
       end
       ns.restRetry = nil
-      if mode.rest and (ns.optRestMore or 0) > 0 and ns.RestChunkNext then ns.restChunkN = 0; C_Timer.After(2, ns.RestChunkNext) end
+      -- 1.5.00029 (Review R 1.4): Zaehler nicht bei jeder Rest Rechnung auf 0, sonst gilt "hoechstens 5" je Anlass statt je
+      -- Sitzung. Zurueck auf 0 nur von Hand (Alle uebrigen Quests, Questen wieder an)
+      if mode.rest and (ns.optRestMore or 0) > 0 and ns.RestChunkNext then ns.restChunkN = ns.restChunkN or 0; C_Timer.After(2, ns.RestChunkNext) end
     end, mode)
   end
 end
@@ -7919,6 +10309,7 @@ end
 local lf = CreateFrame("Frame")
 ns.RegEv(lf, "PLAYER_LEVEL_UP")
 lf:SetScript("OnEvent", function(_, _, lvl)
+  if ns.ABSPIEL and C_Timer and C_Timer.After then C_Timer.After(2, function() pcall(V11.FestLevel) end) end   -- 1.5.00107 (A512 1)
   -- Max Level erreicht: die Leveling Route ist fertig, einmal fragen (Tempo Alles mit den restlichen Quests)
   local maxL = (GetMaxPlayerLevel and GetMaxPlayerLevel()) or 60
   if (lvl or 0) >= maxL then C_Timer.After(8, function() if ns.AskAllAtMax then ns.AskAllAtMax(ns.db and ns.db.opt) end end) end
@@ -7997,13 +10388,17 @@ end
 -- 20.4a (K 19:09, S 19:07): naechstes Stueck der Nach 60 Route im Hintergrund rechnen, ab dem Ende der jetzigen Route
 -- (Ort, schon eingeplante Quests gelten als gemacht), und hinten anhaengen. Die gezeigte Route und die gemachten
 -- Schritte bleiben. Fertig: kurzer Hinweis im Mini Fenster ("Route fertig gerechnet, N Schritte")
-local REST_CHUNKS_MAX = 30
+-- 1.5.00027 (A190 A, S Ja 22.11. 13:16): auf Max Level kostete das Nachholen bis 30 Stuecke Minuten Rechnung (144 bis 184 s je Stueck).
+-- Jetzt von selbst hoechstens 5 Stuecke, mit "alles bis fertig rechnen" (ns.db.allesBisFertig) weiter 30
+local REST_CHUNKS_MAX = 5
+ns.REST_CHUNKS_MAX_ALLES = 30
 -- 20.4b2 (Si 22:40 s60: a5 rechnete 40 bis 49 s statt 7 bis 13, mehr Speicher): die weiteren Stuecke nur rechnen, solange
 -- weniger als REST_AHEAD_STEPS Schritte vor dir liegen. Danach prueft es alle REST_WAIT_S Sekunden, ob wieder eins noetig ist
 local REST_AHEAD_STEPS = 120
 local REST_WAIT_S = 60
 local REST_GAP_S = 10
 function ns.RestChunkNext()
+  if ns.QuestsOff and ns.QuestsOff() then return end
   local db = ns.db
   local o = db and db.opt
   if not (o and o.steps and #o.steps > 0 and o.opts and o.opts.rest) then return end
@@ -8016,13 +10411,21 @@ function ns.RestChunkNext()
   end
   if ns.OptBusy and ns.OptBusy() then C_Timer.After(5, ns.RestChunkNext); return end
   if ns.InInstance and ns.InInstance() then C_Timer.After(10, ns.RestChunkNext); return end
+  -- 1.5.00029 (Review D1.7): nach 30 erledigten Schritten wieder von vorne zaehlen
+  local mk = ns.restChunkMark
+  if not (mk and mk.o == o) then ns.restChunkMark = { o = o, idx = o.idx or 1 }
+  elseif (o.idx or 1) - mk.idx >= 30 then ns.restChunkN = 0; mk.idx = o.idx or 1 end
   ns.restChunkN = (ns.restChunkN or 0) + 1
-  if ns.restChunkN > REST_CHUNKS_MAX then return end
+  local grenze = (db.allesBisFertig and ns.REST_CHUNKS_MAX_ALLES) or REST_CHUNKS_MAX
+  if ns.restChunkN > grenze then
+    if ns.TestLog and ns.restChunkN == grenze + 1 then ns.TestLog("RECHNEN", ("Nach 60: %d Stuecke gerechnet, Rest erst bei Bedarf (%d Quests offen)"):format(grenze, ns.optRestMore or 0)) end
+    return
+  end
   local last = o.steps[#o.steps]
   local acc, tin = SecQuests(o.steps)
   local done, log = {}, {}
-  for qid in pairs(tin) do done[qid] = true end
-  for qid in pairs(acc) do if not tin[qid] then log[qid] = true end end
+  for qid in ns.P(tin) do done[qid] = true end
+  for qid in ns.P(acc) do if not tin[qid] then log[qid] = true end end
   local maxL = (GetMaxPlayerLevel and GetMaxPlayerLevel()) or 60
   local sim = { L = maxL, xp = ns.xpTotal[maxL] or 0, map = last.map, x = last.x, y = last.y, done = done, log = log,
     trained = db.trainedAt or 0, sec = 2 }
@@ -8044,7 +10447,7 @@ function ns.RestChunkNext()
     -- v11e (Pr P26): Stueck ohne Schritte, aber es gibt noch Quests: diese Quests merken (nicht wieder nehmen), gleich weiter
     if n == 0 and (ns.optRestMore or 0) > 0 and ns.optRestChunk then
       ns.restTried = ns.restTried or {}
-      for qid in pairs(ns.optRestChunk) do ns.restTried[qid] = true end
+      for qid in ns.P(ns.optRestChunk) do ns.restTried[qid] = true end
       ns.optRestChunk = nil
       C_Timer.After(1, ns.RestChunkNext)
     elseif n > 0 and (ns.optRestMore or 0) > 0 then
@@ -8081,15 +10484,15 @@ function ns.DiscoverZones(done)
   ns.zonesFinding = true
   local lib = LibQuestieDB
   local ids = lib and lib.Quest and lib.Quest.GetAllIds and lib.Quest.GetAllIds()
-  if type(ids) ~= "table" then ids = {}; for id in pairs(QDB.QuestPointers or {}) do ids[#ids + 1] = id end end
+  if type(ids) ~= "table" then ids = {}; for id in ns.P(QDB.QuestPointers or {}) do ids[#ids + 1] = id end end
   -- Kontinente der bekannten Zonen: neue Zonen nur dort (keine Schlachtfelder oder Instanzen)
   local conts = {}
-  for ui in pairs(ns.zones) do local c = World(ui, 0.5, 0.5); if c then conts[c] = true end end
+  for ui in ns.P(ns.zones) do local c = World(ui, 0.5, 0.5); if c then conts[c] = true end end
   local levels = {}
   local i = 0
   local function Finish()
     local found = {}
-    for ui, l in pairs(levels) do
+    for ui, l in ns.P(levels) do
       local info = C_Map.GetMapInfo and C_Map.GetMapInfo(ui)
       local c = World(ui, 0.5, 0.5)
       if #l >= 8 and info and info.mapType == 3 and c and conts[c] and not ns.zones[ui] then
@@ -8122,7 +10525,7 @@ function ns.DiscoverZones(done)
       local npc = sb and sb[1] and sb[1][1]
       local sp = npc and N(npc, "spawns")
       if type(sp) == "table" then
-        for area in pairs(sp) do
+        for area in ns.P(sp) do
           local ui = Ui(area)
           -- Klassenquests zaehlen nicht (die verzerren den Levelbereich, zb Mondlichtung fuer Druiden)
           local rc = Q(qid, "requiredClasses")
@@ -8147,6 +10550,7 @@ end
 function ns.PlanBuild(reason, onDone)
   local db = ns.db
   if not db or ns.planBuilding then return end
+  if ns.QuestsOff and ns.QuestsOff() then return end   -- 1.5.00029 (Review D1.3)
   if ns.CalcHold() then return end
   -- nochmal versuchen, wenn etwas noch nicht fertig ist: immer nur ein Versuch wartet (der neueste Aufruf zaehlt).
   -- Vorher konnten zwei Warteschleifen gleichzeitig laufen und der Plan wurde beim ersten Start zweimal gerechnet.
@@ -8214,7 +10618,7 @@ function ns.PlanBuild(reason, onDone)
   local xp = (ns.xpTotal[L] or 0) + (ns.Plain and ns.Plain(UnitXP("player")) or UnitXP("player") or 0)
   local inLog = {}
   if ns.ReadLog then ns.ReadLog() end
-  for qid in pairs(ns.logProgress or {}) do inLog[qid] = true end
+  for qid in ns.P(ns.logProgress or {}) do inLog[qid] = true end
   local sim = { L = L, xp = xp, map = mapID, x = px, y = py, done = {}, log = inLog, trained = db.trainedAt or 0 }
   local secs = {}
   -- 20.1b (P9, Sascha 13:16): der erste Abschnitt laeuft sofort, sobald er gerechnet ist (vorher erst nach allen
@@ -8240,7 +10644,9 @@ function ns.PlanBuild(reason, onDone)
       ns.Print((TR"Route fertig: Level %d bis %d, %d Schritte in %d Abschnitten."):format(L, math.floor(secs[#secs].to), n, #secs))
       -- 19.39 (Messung optimizer_lauf: nach dem Fahrplan ca 34 MB Lua Muell): in kleinen Stuecken wegraeumen, kein Ruckler
       if C_Timer and C_Timer.NewTicker then
-        C_Timer.NewTicker(0.2, function() collectgarbage("step", 2000) end, 20)
+        -- 1.5.00041b (A355 2, Sim: Optimizer.lua:9325 lange Aufrufe): ein Schritt von 2000 KB dauerte zu lange. Gleiche Menge
+        -- in kleinen Stuecken (250 KB alle 0,1 s, 160 mal)
+        C_Timer.NewTicker(0.1, function() collectgarbage("step", 250) end, 160)
       end
       -- Alles: Elite und Gruppenquests kommen spaeter (sobald allein machbar) oder mit einer Gruppe
       local m0 = ModeFor(L)
@@ -8384,12 +10790,12 @@ function ns.PlanBuild(reason, onDone)
     local lockTry = F.contLock and not rest and not retryAll and not (db.contSwitch == false)
     local function Snap()
       local b = {}
-      for k, v in pairs(sim.books or {}) do b[k] = v end
+      for k, v in ns.P(sim.books or {}) do b[k] = v end
       return { books = b, bookTurned = sim.bookTurned, trainedOut = sim.trainedOut }
     end
     local function Restore(sn)
       local b = {}
-      for k, v in pairs(sn.books) do b[k] = v end
+      for k, v in ns.P(sn.books) do b[k] = v end
       sim.books, sim.bookTurned, sim.trainedOut = b, sn.bookTurned, sn.trainedOut
     end
     local snapN = Snap()
@@ -8460,13 +10866,13 @@ function ns.PlanBuild(reason, onDone)
       -- Abschnitt mit "Dir fehlen noch X Level": warum es zu wenig Quests gab (fuer das Test Log)
       if opt.hintGap and ns.TestLog and ns.optWhy then
         local list = {}
-        for r, n in pairs(ns.optWhy) do list[#list + 1] = { r, n } end
+        for r, n in ns.P(ns.optWhy) do list[#list + 1] = { r, n } end
         table.sort(list, function(a, b) return a[2] > b[2] end)
         local t = {}
         for k = 1, math.min(6, #list) do t[#t + 1] = tostring(list[k][1]) .. " " .. list[k][2] end
         -- und warum passende Kandidaten nicht eingeplant wurden
         local sl, ts = {}, {}
-        for r, n in pairs(ns.optWhySel or {}) do sl[#sl + 1] = { r, n } end
+        for r, n in ns.P(ns.optWhySel or {}) do sl[#sl + 1] = { r, n } end
         table.sort(sl, function(a, b) return a[2] > b[2] end)
         for k = 1, math.min(6, #sl) do ts[#ts + 1] = tostring(sl[k][1]) .. " " .. sl[k][2] end
         ns.TestLog("RECHNEN", ("Abschnitt %d (Level %.1f): zu wenig Quests, Gruende: %s | nicht eingeplant: %s"):format(#secs + 1, sim.L, table.concat(t, ", "), table.concat(ts, ", ")))
@@ -8498,8 +10904,8 @@ function ns.PlanBuild(reason, onDone)
         end
       end
       -- naechster Abschnitt startet am geplanten Ende
-      for qid in pairs(tin) do sim.done[qid] = true; sim.log[qid] = nil end
-      for qid in pairs(acc) do if not tin[qid] then sim.log[qid] = true end end
+      for qid in ns.P(tin) do sim.done[qid] = true; sim.log[qid] = nil end
+      for qid in ns.P(acc) do if not tin[qid] then sim.log[qid] = true end end
       local e = opt.end_ or {}
       local newXP = e.xp or ((ns.xpTotal[math.floor(opt.to)] or sim.xp))
       if rest then Finish(true); return end -- letzter Abschnitt auf Max Level: fertig
@@ -8549,6 +10955,24 @@ function ns.PlanReload()
 end
 
 function ns.PlanNext(first)
+  -- 1.5.00074 (A434, start_pruef 00073 Teldrassil 854042): der naechste Abschnitt aus dem Plan wurde am Anfang gerechnet, als
+  -- das Ende von Abschnitt 1 noch im Startgebiet lag (StartFirst legte Dolanaar danach ans Ende). Bist du jetzt draussen und
+  -- war das Startgebiet noch nicht verlassen: den neuen Abschnitt kurz danach live ab hier rechnen, dann gilt "verlassen,
+  -- kein Zurueck" (vorher ging es fuer Krone der Erde und Iverron zurueck nach Shadowglen). 00074 hing das am falschen Aufruf
+  if not first and V11.START_FL_ABSCHNITT_LIVE and ns.StartFlDraussenNeu and ns.StartFlDraussenNeu() and C_Timer then
+    C_Timer.After(1, function()
+      -- nur wenn der neue Abschnitt wirklich Schritte in der Flaeche hat
+      local o = ns.db and ns.db.opt
+      local drin = 0
+      for k = (o and o.idx or 1), #(o and o.steps or {}) do
+        local st = o.steps[k]
+        if st and st.map and st.x and st.y and ns.InStartFlaeche(st.map, st.x, st.y) then drin = drin + 1 end
+      end
+      if drin == 0 then return end
+      if ns.TestLog then ns.TestLog("RECHNEN", ("Startgebiet: naechster Abschnitt hat %d Schritte in der Flaeche, du bist draussen, Abschnitt live neu ab hier"):format(drin)) end
+      if not ns.planBuilding and ns.PlanSectionLive then pcall(ns.PlanSectionLive, "auto") end
+    end)
+  end
   local db = ns.db
   local pl = db and db.plan60
   if not (pl and pl.secs) then return end
@@ -8573,12 +10997,12 @@ function ns.PlanNext(first)
   local known = {}
   for k = i, #pl.secs do
     local acc, tin = SecQuests(pl.secs[k].steps)
-    for q in pairs(acc) do known[q] = true end
-    for q in pairs(tin) do known[q] = true end
+    for q in ns.P(acc) do known[q] = true end
+    for q in ns.P(tin) do known[q] = true end
   end
   -- Dungeon, Raid und Elite Quests plant der Fahrplan bewusst nicht, die zaehlen nicht als fremd
   local foreign = 0
-  for qid in pairs(ns.logProgress or {}) do
+  for qid in ns.P(ns.logProgress or {}) do
     if not known[qid] and not (ns.IsDungeonQuest and ns.IsDungeonQuest(qid)) and not (ns.IsEliteQuest and ns.IsEliteQuest(qid)) then
       foreign = foreign + 1
     end
@@ -8640,6 +11064,25 @@ function ns.PlanNext(first)
     ns.PlanSectionLive()
     return
   end
+  -- 1.5.00031 (Sim Fund KONTINENT_OHNE_REISE, Messlauf 00028b: 17 mal am Abschnitt Anfang): der Abschnitt startet am GEPLANTEN Ende
+  -- des vorigen. Stehst du auf einem anderen Kontinent (Ruhestein, Stadt, Zephras), fehlt die Reise zum ersten Schritt. Dann diesen
+  -- Abschnitt live ab deinem Ort rechnen (die Planung setzt die Reise selbst davor)
+  do
+    local st1 = sec.steps and sec.steps[1]
+    local pm = ns.PlayerMap and ns.PlayerMap()
+    local pp = pm and C_Map.GetPlayerMapPosition and C_Map.GetPlayerMapPosition(pm, "player")
+    if st1 and st1.map and pp then
+      local px, py = pp:GetXY()
+      local cMe, cSt = World(pm, px, py), World(st1.map, st1.x or 0.5, st1.y or 0.5)
+      local reise = false
+      for _, a in ipairs(st1.acts or {}) do if a.k == "R" then reise = true end end
+      if cMe and cSt and cMe ~= cSt and not reise then
+        if ns.TestLog then ns.TestLog("RECHNEN", ("Abschnitt %d neu, Grund: anderer Kontinent (du %s, erster Schritt %s %s)"):format(i, tostring(cMe), tostring(cSt), tostring(st1.map))) end
+        ns.PlanSectionLive("kontinent")
+        return
+      end
+    end
+  end
   local nopt = { steps = sec.steps, idx = 1, created = time and time() or 0, from = sec.from, to = sec.to, target = math.floor(sec.to + 0.5),
     quests = sec.quests or 0, sec = sec.sec or 0, xp = sec.xp or 0, rate = sec.rate or 0, title = (TR"Abschnitt %d von %d"):format(i, #pl.secs), opts = sec.opts, plan = i }
   -- 20.1 (P7): Fahrplan fertig, waehrend eine Zusatz Route laeuft: der Abschnitt wartet im Level Profil
@@ -8668,6 +11111,7 @@ end
 local liveSaid = 0
 function ns.PlanSectionLive(why)
   local db = ns.db
+  if ns.QuestsOff and ns.QuestsOff() then return end   -- 1.5.00029 (Review D1.3): sonst 20 Versuche alle 5 s
   -- 1.3.1a (P119): unterwegs (Flug, Schiff, Zeppelin, Tiefenbahn, Laden) ist die Position kein Startort: nach der Ankunft
   if ns.UwHold and not (ns.UwIsHand and ns.UwIsHand()) and not (why and ns.UW and ns.UW.NO_HOLD[why]) and ns.UwHold("abschnitt") then
     ns.UwLater("abschnitt", function() ns.PlanSectionLive(why) end)
@@ -9067,12 +11511,12 @@ function ns.PlanHistUpdate()
   db.planHist = db.planHist or { lvl = {}, zone = {} }
   local H = db.planHist
   H.lvl, H.zone = H.lvl or {}, H.zone or {}
-  for lv, sec in pairs(lvlRest) do
+  for lv, sec in ns.P(lvlRest) do
     if lv == L0 then H.lvl[lv] = (lt[lv] or 0) + sec
     elseif lv > L0 then H.lvl[lv] = sec end
   end
   local zst = perf.zones or {}
-  for z, sec in pairs(zoneRest) do
+  for z, sec in ns.P(zoneRest) do
     local zs = zst[z]
     H.zone[z] = ((zs and zs.t) or 0) + sec
   end
@@ -9281,7 +11725,7 @@ function ns.PlanZoneRows()
   local cur = ns.CurZone and ns.CurZone()
   local perf = ns.PerfData and ns.PerfData() or {}
   local zst = perf.zones or {}
-  for z, plan in pairs(H.zone or {}) do
+  for z, plan in ns.P(H.zone or {}) do
     local zs = zst[z]
     local act = zs and zs.t or 0
     local rest = H.rest and H.rest[z] or 0
@@ -9433,7 +11877,7 @@ function ns.ProfileStash(o)
   st[StashKey(o.title, o.steps)] = p
   -- zu viele: die aelteste weg
   local n, oldK, oldAt = 0, nil, math.huge
-  for k, v in pairs(st) do n = n + 1; if (v.at or 0) < oldAt then oldK, oldAt = k, v.at or 0 end end
+  for k, v in ns.P(st) do n = n + 1; if (v.at or 0) < oldAt then oldK, oldAt = k, v.at or 0 end end
   if n > STASH_MAX and oldK then st[oldK] = nil end
 end
 -- gemerkte Zusatz Route mit diesem Namen, wenn sie noch offen ist und du nicht weit weg bist (sonst nil: neu rechnen)
@@ -9650,10 +12094,12 @@ function ns.RedoCurrentRoute(why)
 end
 -- 1.1 (K Stufe B 14): Dungeon Route nachfuehren. Nach jedem Schritt und sonst alle DUNG_EVERY_S Sekunden aus den Daten
 -- neu bauen, was noch fehlt; nur laden, wenn sich etwas geaendert hat (andere Quests oder Reihenfolge)
-V11.DUNG_EVERY_S = 20
+-- 1.5.00011 (A093 3, S Log 21:31: 3 Ruckler bis 300 ms hier): ns.DungeonRoute rechnet alle Dungeon Quests neu und laeuft
+-- nicht in Stuecken. Nach Zeit nur noch alle 120 s und nur im Stehen ausser Kampf, bei Questlog oder Schritt Wechsel sofort
+V11.DUNG_EVERY_S = 120
 function V11.DungLogSig()
   local n, c = 0, 0
-  for q, p in pairs(ns.logProgress or {}) do
+  for q, p in ns.P(ns.logProgress or {}) do
     if type(q) == "number" then n = n + q; if type(p) == "table" and p.complete then c = c + q end end
   end
   return n .. ":" .. c
@@ -9681,6 +12127,7 @@ function V11.DungTick()
   local ls = V11.DungLogSig()
   local why = (V11.dungLogS ~= nil and ls ~= V11.dungLogS) and "Questlog" or (V11.dungIdx ~= idx and "Schritt" or "Zeit")
   if V11.dungIdx == idx and now - V11.dungAt < V11.DUNG_EVERY_S and ls == V11.dungLogS then return end
+  if why == "Zeit" and ((ns.stillFor or 0) < 3 or (InCombatLockdown and InCombatLockdown())) then return end
   V11.dungIdx, V11.dungAt, V11.dungLogS = idx, now, ls
   if idx > #o.steps then return end
   for _, d in ipairs(ns.dungeons or {}) do
@@ -9781,7 +12228,7 @@ function V11.ReopenObjectives(opt, i)
           for _, b in ipairs(sj.acts or {}) do
             if b.k == "O" and b.qid == a.qid and not ActDone(b) then
               local c = {}
-              for k, v in pairs(b) do c[k] = v end
+              for k, v in ns.P(b) do c[k] = v end
               c.pre, c.reopen = nil, true
               add[#add + 1] = { map = sj.map, x = sj.x, y = sj.y, lvl = s.lvl, t = s.t, acts = { c } }
             end
@@ -9979,7 +12426,7 @@ function ns.LiveReplan(reason, ctx)
       for k = 1, n do
         pre[k] = {}
         for j = 1, k - 1 do
-          for q in pairs(win[k].q) do if win[j].q[q] then pre[k][j] = true; break end end
+          for q in ns.P(win[k].q) do if win[j].q[q] then pre[k][j] = true; break end end
           if not pre[k][j] then
             for _, a in ipairs(win[k].st.acts or {}) do
               if a.k == "A" and a.qid and V11.NeedsTurnIn(a.qid, win[j].st) then pre[k][j] = true; break end
@@ -10007,7 +12454,7 @@ function ns.LiveReplan(reason, ctx)
           for k = 1, n do
             if not gUsed[k] then
               local ok = true
-              for j in pairs(pre[k]) do if not gUsed[j] then ok = false; break end end
+              for j in ns.P(pre[k]) do if not gUsed[j] then ok = false; break end end
               if ok then local d = D(gx, gy, win[k].x, win[k].y); if not bd or d < bd then bk, bd = k, d end end
             end
           end
@@ -10033,7 +12480,7 @@ function ns.LiveReplan(reason, ctx)
         for k = 1, n do
           if not used[k] then
             local ok = true
-            for j in pairs(pre[k]) do if not used[j] then ok = false; break end end
+            for j in ns.P(pre[k]) do if not used[j] then ok = false; break end end
             if ok then
               used[k] = true; cur[depth] = k
               Rec(depth + 1, acc + D(x, y, win[k].x, win[k].y), win[k].x, win[k].y)
@@ -10109,7 +12556,7 @@ function ns.LiveChance()
   local c, wx, wy = LiveRef(nil)
   if not c then return end
   local nLog = 0
-  for _ in pairs(ns.logProgress or {}) do nLog = nLog + 1 end
+  for _ in ns.P(ns.logProgress or {}) do nLog = nLog + 1 end
   if ns.LogMax and nLog >= ns.LogMax() then return end
   local myL = (UnitLevel and UnitLevel("player")) or 1
   local speed = (ns.PlanSpeed and ns.PlanSpeed()) or 7
@@ -10148,6 +12595,15 @@ function ns.LiveChance()
   for _, a in ipairs(st.acts) do names[#names + 1] = a.quest or tostring(a.qid) end
   liveChance = { opt = opt, st = st, idx = i0 }
   liveChanceRes = { text = table.concat(names, ", "), sec = bs }
+  -- 1.5.00128 (S Fehler Meldung 05.12. 01:36 Sen'jin: "route fuehlt sich nicht fluessig an hin und her, quest liegenlassen
+  -- vermutlich fuer spaeter, hab aber 40 Questplaetze"): Annehmen in der Naehe (Umweg bis LIVE_CHANCE_AUTO_S) kommt von selbst
+  -- jetzt dran, wenn im Log genug Platz bleibt. Vorher nur Hinweis mit Klick. Schalter V11.LIVE_CHANCE_AUTO_S (0 = aus)
+  local autoS = V11.LIVE_CHANCE_AUTO_S or 0
+  if autoS > 0 and bs <= autoS and not (ns.LogMax and nLog + #st.acts > ns.LogMax() - (V11.LIVE_CHANCE_AUTO_FREI or 3)) then
+    LiveLog(("Gelegenheit automatisch: %s (%d s Umweg)"):format(liveChanceRes.text, bs))
+    pcall(ns.LiveChanceTake)
+    return nil
+  end
   return liveChanceRes
 end
 
@@ -10203,7 +12659,7 @@ function ns.IsReserveQuest(qid)
   local opt = db.opt
   -- Platz im Log
   local nLog, nRes = 0, 0
-  for id in pairs(ns.logProgress or {}) do
+  for id in ns.P(ns.logProgress or {}) do
     nLog = nLog + 1
     if db.reserveQ and db.reserveQ[id] then nRes = nRes + 1 end
   end
@@ -10243,7 +12699,7 @@ end
 function V11.ReserveTurnIn(c, wx, wy, speed)
   local db = ns.db
   if not (db and db.reserveQ) then return end
-  for qid in pairs(db.reserveQ) do
+  for qid in ns.P(db.reserveQ) do
     local lp = ns.logProgress and ns.logProgress[qid]
     if not lp then
       if not (ns.logProgress and next(ns.logProgress)) then return end
@@ -10294,7 +12750,7 @@ function ns.ReserveOnDrift()
   if not c then return end
   local speed = (ns.PlanSpeed and ns.PlanSpeed()) or 7
   V11.reserveDone = V11.reserveDone or {}
-  for qid in pairs(db.reserveQ) do
+  for qid in ns.P(db.reserveQ) do
     local lp = ns.logProgress and ns.logProgress[qid]
     local q = lp and ReserveBuild(qid)
     if q then
@@ -10332,7 +12788,7 @@ function ns.ReserveDropHint()
   local db = ns.db
   if not (db and db.reserveQ and db.opt and db.opt.steps and LiveOn()) then return end
   local pts
-  for qid in pairs(db.reserveQ) do
+  for qid in ns.P(db.reserveQ) do
     local lp = ns.logProgress and ns.logProgress[qid]
     if lp and not lp.complete then
       local q = ReserveBuild(qid)
@@ -10346,6 +12802,69 @@ function ns.ReserveDropHint()
       end
     end
   end
+end
+
+-- 00041c (A355 Planer Teil Cluster): ein zurueckgestelltes Gebiet hinten anstellen. Die Ziel Teile (O) dieser Ziele aus
+-- den naechsten Schritten kommen als eigene Schritte hinter die folgenden Schritte derselben Karte (hoechstens CL_LATER_N),
+-- nie hinter einen Schritt mit Abgabe oder Annehmen derselben Quest und nie auf eine andere Karte. Die Live Umstellung
+-- holt sie in den naechsten 3 Min nur mit dreifachem Gewinn zurueck (wie nach einer eigenen Umstellung).
+-- Gibt die Zahl verschobener Teile und uebersprungener Schritte zurueck (0, 0 = nichts geaendert).
+function ns.OptClusterLater(ids, mapID)
+  local CL_LATER_N, CL_NACH = 4, 6
+  local opt = ns.db and ns.db.opt
+  if not (opt and opt.steps and ids and mapID) then return 0, 0 end
+  local function Id(a) return ("%s:%s"):format(tostring(a.qid), tostring(a.obj or a.item or "")) end
+  local i0 = opt.idx or 1
+  local src, qset, last = {}, {}, nil
+  for i = i0, math.min(#opt.steps, i0 + CL_NACH) do
+    local s = opt.steps[i]
+    if s and s.map == mapID then
+      local mv
+      for _, a in ipairs(s.acts or {}) do
+        if a.k == "O" and a.qid and ids[Id(a)] then mv = mv or {}; mv[#mv + 1] = a; qset[a.qid] = true end
+      end
+      if mv then src[#src + 1] = { i = i, st = s, acts = mv }; last = i end
+    end
+  end
+  if not last then return 0, 0 end
+  -- wohin: hinter die folgenden Schritte derselben Karte, ohne Abgabe/Annehmen derselben Quests
+  local pos, n = last + 1, 0
+  while pos <= #opt.steps and n < CL_LATER_N do
+    local s = opt.steps[pos]
+    if not s or s.map ~= mapID then break end
+    local stop = false
+    for _, a in ipairs(s.acts or {}) do if a.qid and qset[a.qid] then stop = true; break end end
+    if stop then break end
+    pos, n = pos + 1, n + 1
+  end
+  if n == 0 then return 0, 0 end
+  local prev = opt.steps[pos - 1]
+  local neu, nTeile = {}, 0
+  for _, e in ipairs(src) do
+    local c = {}
+    for k, v in pairs(e.st) do if k ~= "acts" then c[k] = v end end
+    c.acts = {}
+    for _, a in ipairs(e.acts) do c.acts[#c.acts + 1] = a; nTeile = nTeile + 1 end
+    c.lvl, c.t = prev and prev.lvl or c.lvl, prev and prev.t or c.t
+    c.clusterLater = true
+    neu[#neu + 1] = c
+  end
+  for k = #neu, 1, -1 do table.insert(opt.steps, pos, neu[k]) end
+  -- aus den alten Schritten raus (von hinten, die liegen alle vor pos), leere Schritte weg
+  for k = #src, 1, -1 do
+    local e = src[k]
+    local weg = {}
+    for _, a in ipairs(e.acts) do weg[a] = true end
+    for j = #e.st.acts, 1, -1 do if weg[e.st.acts[j]] then table.remove(e.st.acts, j) end end
+    if #e.st.acts == 0 then table.remove(opt.steps, e.i) end
+  end
+  liveCache.key = nil
+  local L = ns.liveState
+  if L and neu[1] then L.leftStep, L.leftAt = neu[1], GetTime and GetTime() or 0 end
+  if ns.TestLog then ns.TestLog("PFEIL", ("Gebiet hinten angestellt: %d Teile hinter %d Schritte"):format(nTeile, n)) end
+  if ns.Draw then ns.Draw() end
+  if ns.RefreshHud then ns.RefreshHud() end
+  return nTeile, n
 end
 
 -- Klick auf die Gelegenheit: der Schritt kommt jetzt dran (vor den aktuellen)

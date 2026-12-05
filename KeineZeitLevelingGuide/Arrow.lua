@@ -325,6 +325,15 @@ local function ResolveRaw(db)
           end
         end
       end
+      -- 1.5.00041b (A345, A346, B 27.11.): V11.CLUSTER (Standard aus). Liegen mehrere offene Ziele nah beisammen, fuehrt der
+      -- Pfeil im Rundgang ueber ihre Haufen (Gebiet.lua, GebietPfeil.lua). Aus oder kein Gebiet: alles wie bisher
+      if ca and ca.k == "O" and ns.V11 and ns.V11.CLUSTER and ns.GebietPfeil then
+        local okG, gx, gy, gtxt = pcall(ns.GebietPfeil, ca, stp, mapID, px, py)
+        if okG and gx then
+          stp = setmetatable({ x = gx, y = gy, map = mapID }, { __index = stp })
+          oname = (oname or "") .. (gtxt or "")
+        end
+      end
       -- zu Fuss: um Berge herum ueber bekannte Wege, in andere Zonen ueber bekannte Uebergaenge
       -- 20.3k (K Punkt 19a, Test 20.3j: Pfeil gerade zum Zeppelin Turm, keine Linie): Reise Schritte (Zeppelin, Schiff, Flug)
       -- sind auch Orte, zu denen man laeuft. Der Pfeil geht jetzt den Weg wie bei jedem Schritt. Schalter db.reiseWeg=false = alt
@@ -381,6 +390,11 @@ local function ResolveRaw(db)
       local m, a, b, tx, ty = OnPlayerMap(mapID, px, py, stp.map, stp.x, stp.y)
       if m then resolveSrc = "opt"; return m, a, b, tx, ty, oname, opt_pt end
     elseif db.opt then
+      -- 1.5.00041h (A371 2, R Review 3.8): Ende eines Abschnitts mit Fahrplan ist nicht das Ende der Route, der naechste
+      -- Abschnitt wird gleich gerechnet. Dann nicht "Route fertig" zeigen (wirkte wie ein Fehler)
+      if ns.PlanActive and ns.PlanActive() and not (ns.OptSpecial and ns.OptSpecial(db.opt)) and (UnitLevel("player") or 1) < (ns.MAXLVL or 60) then
+        return nil, TR"Abschnitt fertig, der nächste wird berechnet ..."
+      end
       return nil, TR"Route fertig"
     end
   end

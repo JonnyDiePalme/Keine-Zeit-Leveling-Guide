@@ -89,7 +89,7 @@ local function Tick()
   if not db or db.autoShare == false or not (IsInGroup and IsInGroup()) then return end
   if InCombatLockdown and InCombatLockdown() then return end
   if ns.ShareState and ns.ShareState() then return end   -- 1.4r: "Mit Gruppe teilen" laeuft
-  if not (QuestLogPushQuest and SelectQuestLogEntry) then return end
+  if not (QuestLogPushQuest and ns.QLogCanSelect and ns.QLogCanSelect()) then return end   -- 1.5.00031 (A250): Forever nur C_QuestLog
   if lastPush and GetTime() - lastPush.at < 4 then return end
   local log = ns.logProgress or {}
   local units = Units()
@@ -107,10 +107,8 @@ local function Tick()
         end
       end
       if #targets > 0 then
-        local idx = LogIndex(qid)
-        if idx then
-          SelectQuestLogEntry(idx)
-          if GetQuestLogPushable and not GetQuestLogPushable() then
+        if ns.QLogSelect(qid) then
+          if (C_QuestLog and C_QuestLog.IsPushableQuest and not GetQuestLogPushable and not C_QuestLog.IsPushableQuest(qid)) or (GetQuestLogPushable and not GetQuestLogPushable()) then
             noShare[qid] = true
           else
             ns.Api.Prot("QuestLogPushQuest", QuestLogPushQuest)
@@ -227,10 +225,8 @@ ShareNext = function()
   while sh.i < #sh.list do
     sh.i = sh.i + 1
     local qid = sh.list[sh.i]
-    local idx = LogIndex(qid)
-    if idx and not (InCombatLockdown and InCombatLockdown()) then
-      SelectQuestLogEntry(idx)
-      if not (GetQuestLogPushable and not GetQuestLogPushable()) then
+    if not (InCombatLockdown and InCombatLockdown()) and ns.QLogSelect(qid) then
+      if not (GetQuestLogPushable and not GetQuestLogPushable()) and not (C_QuestLog and C_QuestLog.IsPushableQuest and not GetQuestLogPushable and not C_QuestLog.IsPushableQuest(qid)) then
         local ok = ns.Api.Prot("QuestLogPushQuest", QuestLogPushQuest)
         local forb = ns.db and ns.db.forbidden and (tonumber(ns.db.forbidden.QuestLogPushQuest) or 0) > 0
         if not ok or forb then
@@ -253,7 +249,7 @@ end
 -- davon nur die im Log. Teilbar prueft ShareNext wie bisher
 function ns.ShareRouteQuests(only)
   if not (IsInGroup and IsInGroup()) then ns.Print(TR"Teilen geht nur in einer Gruppe."); return end
-  if not (QuestLogPushQuest and SelectQuestLogEntry) then return end
+  if not (QuestLogPushQuest and ns.QLogCanSelect and ns.QLogCanSelect()) then return end   -- 1.5.00031 (A250): Forever nur C_QuestLog
   if share then
     -- laeuft schon: je Klick weiter (wenn der Client nur mit Klick teilt)
     if share.manual and not share.cur then ShareNext() else ns.Print((TR"Teilen läuft: %d/%d"):format(share.i, #share.list)) end

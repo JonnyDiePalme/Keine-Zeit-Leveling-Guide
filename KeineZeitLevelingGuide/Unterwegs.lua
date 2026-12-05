@@ -74,6 +74,8 @@ end
 
 -- Weg ab dem Landepunkt vorrechnen (nur Caches fuellen, nichts aendern)
 local function Pre(why)
+  -- 1.5.00002 (Pr BER 20:25 Befund 2): Navi auf Schiff oder Zeppelin: den ganzen Navi Plan ab dem Ankunft Steg vorrechnen
+  if ns.NaviPreRide then pcall(ns.NaviPreRide, why) end
   local fm, fx, fy, tm, tx, ty, src
   local nv = ns.navi
   local lg = nv and not nv.hidden and nv.legs and nv.legs[nv.cur]
@@ -187,6 +189,15 @@ function ns.UwHud(i)
     line = Kurz(lg.text, UW.NAME_MAX * 2)
   end
   if not line then return i end
+  -- 1.5.00124 (A561, Sim DUP_HUD_LINE "Flug nach ..." doppelt, auch 00122): UI.lua gibt beim Stehen bis 3 s dieselbe Info
+  -- Tabelle aus dem Zwischenspeicher zurueck. Hier wurde in diese Tabelle eingefuegt, darum stand die Zeile pro Takt einmal
+  -- mehr da. Jetzt eine Kopie (Tabelle und objs), der Zwischenspeicher bleibt unveraendert
+  local j = {}
+  for k, v in pairs(i) do j[k] = v end
+  local objs = {}
+  for n, v in ipairs(i.objs or {}) do objs[n] = v end
+  j.objs = objs
+  i = j
   -- Schritt nach der Landung: Navi naechster Abschnitt, Route der naechste Schritt, wenn der jetzige die Reise ist
   if i.navi and nv then
     local nx = nv.legs[nv.cur + 1]

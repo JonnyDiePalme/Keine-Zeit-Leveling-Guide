@@ -49,6 +49,7 @@ local function GetPin(i)
   p:SetTexture("Interface\\Buttons\\WHITE8X8")
   p:SetTexCoord(0, 1, 0, 1)
   p:SetDrawLayer("OVERLAY", 6)
+  p:SetAlpha(1)
   return p
 end
 
@@ -93,15 +94,22 @@ local function FallbackPath(K, mapID, px, py, p1, slow)
   if not (K and K.PathPts and K.HasZone) then return nil end
   local now = GetTime()
   local key = ("%d:%.3f:%.3f"):format(mapID, p1[1], p1[2])
-  if pathFb.key == key and now - pathFb.t < (slow and 4 or 2) then return pathFb.pts end
-  pathFb.key, pathFb.t, pathFb.pts = key, now, nil
+  -- 1.5.00041b (A355 2, Sim: MiniRoute.lua:646 lange Aufrufe): war die letzte Weg Rechnung teuer (ueber 15 ms), wartet die
+  -- naechste laenger (doppelt, hoechstens 16 s). Gleiches Ziel: alter Weg bleibt so lange
+  local warte = pathFb.warte or (slow and 4 or 2)
+  if pathFb.key == key and now - pathFb.t < warte then return pathFb.pts end
+  local alt = (pathFb.key == key) and pathFb.pts or nil
+  pathFb.key, pathFb.t, pathFb.pts = key, now, alt
+  local t0 = debugprofilestop and debugprofilestop()
   local ok, got = pcall(K.PathPts, mapID, px, py, p1[1], p1[2])
+  local dt = t0 and (debugprofilestop() - t0) or 0
+  pathFb.warte = (dt > 15) and math.min(16, warte * 2) or (slow and 4 or 2)
   if ok and type(got) == "table" and #got > 0 then
     local out = {}
     for _, q in ipairs(got) do
       if q[1] and q[2] then out[#out + 1] = { q[1], q[2] } end
     end
-    if #out > 0 then pathFb.pts = out end
+    pathFb.pts = (#out > 0) and out or nil
   end
   return pathFb.pts
 end
@@ -229,7 +237,12 @@ local function Update()
     pts = way
   end
   local lastX, lastY, lastIn = 0, 0, true -- Linie startet beim Spieler
+  local lastTarget = false
   local nl, np = 0, 0
+  -- 1.5.00028 (A202 2, S 14:05): bei Berufe Runden endet die Linie FARM_GAP_YD vor der Stelle, Linie und Ziel Punkt
+  -- durchsichtiger, damit der gelbe Punkt von Mineralien oder Kraeuter finden zu sehen bleibt
+  local farmGap = useOpt and db.opt.prof and not naviOn and (ns.FARM_GAP_YD or 7) * scale or nil
+  local lineA = farmGap and (ns.FARM_LINE_A or 0.55) or 0.9
   for _, p in ipairs(pts) do
     local x, y, inside = ToMini(p[1], p[2])
     if (inside or lastIn) and not gps then
@@ -246,10 +259,21 @@ local function Update()
       end
       if not inside then bx, by = Clip(ax, ay, bx, by) end
       if not lastIn then ax, ay = Clip(bx, by, ax, ay) end
+      if farmGap and p.target and inside then
+        local dx, dy = bx - ax, by - ay
+        local L = math.sqrt(dx * dx + dy * dy)
+        if L > farmGap then bx, by = bx - dx / L * farmGap, by - dy / L * farmGap else bx, by = ax, ay end
+      end
+      -- 1.5.00029 (Review D1.6): Luecke auch am Anfang der Linie, die vom Halt weg geht
+      if farmGap and lastTarget and lastIn then
+        local dx, dy = bx - ax, by - ay
+        local L = math.sqrt(dx * dx + dy * dy)
+        if L > farmGap then ax, ay = ax + dx / L * farmGap, ay + dy / L * farmGap else ax, ay = bx, by end
+      end
       nl = nl + 1
       local l = GetLine(nl)
       local c = p.col or (ns.KINDCOL and ns.KINDCOL[p.kind]) or { 1, 0.75, 0.1 }
-      l:SetColorTexture(c[1], c[2], c[3], 0.9)
+      l:SetColorTexture(c[1], c[2], c[3], lineA)
       l:ClearAllPoints()
       l:SetStartPoint("CENTER", overlay, ax, ay)
       l:SetEndPoint("CENTER", overlay, bx, by)
@@ -268,6 +292,7 @@ local function Update()
           local sz = math.floor(((p.giver or p.both) and 14 or 11) * PS + 0.5)
           if p.target then sz = sz + 4 end
           pin:SetDrawLayer("OVERLAY", p.target and 7 or 6)
+          pin:SetAlpha((farmGap and p.target) and (ns.FARM_PIN_A or 0.45) or 1)
           pin:SetSize(sz, sz)
           pin:ClearAllPoints()
           pin:SetPoint("CENTER", overlay, "CENTER", x, y)
@@ -303,6 +328,7 @@ local function Update()
         local pin = GetPin(np)
         if p.giver then pin:SetTexture(CIRCLE) end
         pin:SetVertexColor(c[1], c[2], c[3], 1)
+        pin:SetAlpha((farmGap and p.target) and (ns.FARM_PIN_A or 0.45) or 1)
         local sz = math.floor((p.giver and (p.target and 10 or 8) or (p.target and 7 or 5)) * PS + 0.5)
         pin:SetSize(sz, sz)
         pin:ClearAllPoints()
@@ -311,6 +337,7 @@ local function Update()
       end
     end
     lastX, lastY, lastIn = x, y, inside
+    lastTarget = p.target and true or false
   end
 
   -- 20.3 (AUF 01:08, Vorschlag Ad): Farm Runde als geschlossene Linie (letzter Punkt zurueck zum ersten).
@@ -495,6 +522,10 @@ local function MapButtonText()
       b:ClearAllPoints(); b:SetPoint("TOP", mapBar, "TOP", 0, y)
       y = y - 32
       MarkOn(b, d.on and d.on())
+      if b.pulse then
+        if d.pick and d.pick() then b.glow:Show(); if not b.pulse:IsPlaying() then b.pulse:Play() end
+        elseif b.pulse:IsPlaying() then b.pulse:Stop(); b.glow:SetAlpha(1); b.glow:Hide(); MarkOn(b, d.on and d.on()) end
+      end
     end
   end
   mapBar:SetHeight(-y + 2)
@@ -514,13 +545,23 @@ local function MakeMapBtn(d)
   b.icon:SetPoint("TOPLEFT", 3, -3); b.icon:SetPoint("BOTTOMRIGHT", -3, 3)
   -- Symbole aus Figma, je UI eigene; sonst das WoW Icon
   local IDX = { route = 0, mini = 1, books = 2, gold = 3, omap = 4, paint = 5 }
+  -- 1.5.00004 (M86): Knopf von aussen mit Symbol aus dem HUD Atlas (gleicher Figma Stil), d.hud = Name wie bei T.HudIcon
+  local hf, hl_, hr_, ht_, hb_
+  if d.hud and T and T.HudIconTex then hf, hl_, hr_, ht_, hb_ = T.HudIconTex(d.hud) end
   if T and T.MapIcon and IDX[d.key] then T.MapIcon(b.icon, IDX[d.key])
+  elseif hf then b.icon:SetTexture(hf); b.icon:SetTexCoord(hl_, hr_, ht_, hb_)
+  elseif d.iconFull then b.icon:SetTexture(d.icon); b.icon:SetTexCoord(0, 1, 0, 1)   -- 1.5.00005: eigenes Bild ganz
   else b.icon:SetTexture(d.icon); b.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92) end
   b.glow = b:CreateTexture(nil, "OVERLAY")
   b.glow:SetTexture("Interface\\Buttons\\CheckButtonHilight")
   b.glow:SetBlendMode("ADD")
   b.glow:SetAllPoints(b.icon)
   b.glow:Hide()
+  -- 1.5.00004 (M85): Setz Modus (d.pick) pulst das Leuchten, auch bei ElvUI
+  b.pulse = b.glow:CreateAnimationGroup()
+  b.pulse:SetLooping("BOUNCE")
+  local pa = b.pulse:CreateAnimation("Alpha")
+  pa:SetFromAlpha(1); pa:SetToAlpha(0.25); pa:SetDuration(0.5)
   local hl = b:CreateTexture(nil, "HIGHLIGHT")
   hl:SetAllPoints(b.icon); hl:SetColorTexture(1, 1, 1, 0.2)
   b:SetScript("OnClick", function() d.click(); MapButtonText() end)

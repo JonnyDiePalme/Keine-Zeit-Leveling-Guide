@@ -383,6 +383,8 @@ local function CountTargetKill()
   counted[g] = GetTime()
   local npc = NpcFromGUID(g)
   if npc and ns.OnKill then pcall(ns.OnKill, npc, Plain(UnitName("target"))) end
+  -- 1.5.00029 (Review F.3): Kill Zaehler der SCHRITT Zeilen (stepStat.kills) kam nur vom Kampflog, auf Forever immer 0
+  if npc and ns.TestLogAddKill then pcall(ns.TestLogAddKill, 1) end
   local r = npc and Rec(npc)
   if r then
     r.kc = r.kc + 1

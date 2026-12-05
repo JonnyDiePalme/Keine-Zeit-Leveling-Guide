@@ -121,7 +121,8 @@ local function SOf(L)
   for i = 2, #a do
     if L < a[i].lvl then
       local p = a[i - 1]
-      return p.s + (a[i].s - p.s) * math.min(WEG_HOLD_F, (L - p.lvl) / math.max(0.01, a[i].lvl - p.lvl))
+      local fr = (L - p.lvl) / math.max(0.01, a[i].lvl - p.lvl)
+      return p.s + (a[i].s - p.s) * (a[i].tail and fr or math.min(WEG_HOLD_F, fr))
     end
   end
   return a[#a].s
@@ -191,8 +192,22 @@ local function BuildPath(pg)
       Arc(xc, yB + r, r, dir, 0, -math.pi / 2)
     end
     local x = b.cx
-    if i == #cards then x = b.cx + Dir(b) * (b.cwr or 200) * TURN_F * 0.7 end
-    anc[#anc + 1] = { lvl = b.st.lvl, s = Add(x, FY(b)) }
+    if i == #cards then
+      -- 1.5.00023 (A163, S 18:15: Figur bleibt bei 48, S ist 55): die letzte Karte ist oft eine Stufe unter Max Level.
+      -- Vorher endete der Weg dort, die Figur blieb stehen und zeigte das Level der Karte. Jetzt Karte Mitte = ihre Stufe,
+      -- Ende vom Weg = Max Level, dazwischen laeuft die Figur ohne Halten mit deinem Level weiter
+      local maxL = GetMaxPlayerLevel and GetMaxPlayerLevel() or 60
+      if maxL > b.st.lvl then
+        anc[#anc + 1] = { lvl = b.st.lvl, s = Add(b.cx, FY(b)) }
+        x = b.cx + Dir(b) * (b.cwr or 200) * TURN_F * 0.7
+        anc[#anc + 1] = { lvl = maxL, s = Add(x, FY(b)), tail = true }
+      else
+        x = b.cx + Dir(b) * (b.cwr or 200) * TURN_F * 0.7
+        anc[#anc + 1] = { lvl = b.st.lvl, s = Add(x, FY(b)) }
+      end
+    else
+      anc[#anc + 1] = { lvl = b.st.lvl, s = Add(x, FY(b)) }
+    end
   end
   return { pts = pts, anc = anc, ch = first:GetHeight() or 80 }
 end

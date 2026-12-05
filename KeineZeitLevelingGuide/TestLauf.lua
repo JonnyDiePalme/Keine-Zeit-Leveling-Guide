@@ -9,13 +9,24 @@ local TR = ns.TR
 -- Liste des Clients). 1.4zf (P199): mit dem Schalter Bild bei Meldung je Navi Ziel die Karte mit Weg und ein Bild.
 -- 1.4zp (P201): mit dem Schalter auch je Fenster ein Bild und die Karte (Kontinent, Zonen) mit dem Weg; Teil extras
 -- (Suche aktiv halten, Pause, Mein Weg, Ausruestung, Teilen, Kanal); M40: Takt Zeit und Rahmen je Seite.
-ns.TL = { STEP_S = 0.6, TREE_MAX = 400, TEXT_MAX = 40, DATEN_N = 50, EVENTS_PER_LINE = 60 }
+-- 1.5.00020 (A124, S 21:57 Test dauert zu lange): Takt 0.6 auf 0.25 s. Zwischen zwei Bildern haelt Next selbst SHOT_GAP ein
+-- (vorher leere Schritte), echte Wartezeiten sind Pause(s) Schritte. Je Teil eine Zeile "TEST | Teil x, Dauer n s, Schritte m"
+ns.TL = { STEP_S = 0.25, SHOT_GAP = 1.2, TREE_MAX = 400, TEXT_MAX = 40, DATEN_N = 50, EVENTS_PER_LINE = 60 }
 local TL = ns.TL
 local running = false
 
 function ns.TestAvailable() return type(_G.KZLG_TEST) == "table" end
 
 local function Log(cat, msg) if ns.TestLog then ns.TestLog(cat, msg) end end
+-- 1.5.00019 (A120, S 19:27): jede Test Art mit Zeile "TEST | Start <Name>" und "TEST | Ende <Name>, Dauer n s, Ergebnis x",
+-- damit die Log Auswertung Test Zeiten (Rechenzeit, Speicher, fps) vom normalen Spielen trennt
+local tStart = {}
+local function TMark(name) tStart[name] = GetTime(); Log("TEST", "Start " .. name) end
+local function TEnd(name, res)
+  local d = tStart[name] and (GetTime() - tStart[name]) or 0
+  tStart[name] = nil
+  Log("TEST", ("Ende %s, Dauer %d s, Ergebnis %s"):format(name, math.floor(d), tostring(res or "ok")))
+end
 -- 1.4zzf (P216, S 13:42): Fortschritt Balken oberhalb vom Mini Fenster (wo die Hinweise sind), nur solange ein Test laeuft.
 -- Name vom Teil, "Schritt 12 von 80" und Balken; Karten Test "Zone 7 von 48, Ziel 15 von 23". Ende: kurz "Test fertig", dann weg.
 -- Jede Zeile auch als TESTSCHRITT ins Log (hoechstens je Teil Wechsel), damit Pr den Stand sieht.
@@ -253,7 +264,34 @@ local function Count(f, n)
   return n
 end
 local function Now() return debugprofilestop and debugprofilestop() or 0 end
-local function Shot(what) if ns.ShotOn and ns.ShotOn() and ns.TakeShot then ns.TakeShot(what, 0.15) end end
+local function Shot(what) if ns.ShotOn and ns.ShotOn() and ns.TakeShot then TL.lastShot = GetTime(); ns.TakeShot(what, 0.15) end end
+-- Warte Schritt: Next wartet s Sekunden statt dem Takt
+local function Pause(sec) return function() return "wait", sec end end
+-- Wartezeit nach einem Schritt: skip 0, Pause s, sonst Takt, aber nie kuerzer als SHOT_GAP seit dem letzten Bild
+local function Delay(ok, r1, r2)
+  if ok and r1 == "skip" then return 0 end
+  local d = (ok and r1 == "wait" and tonumber(r2)) or TL.STEP_S
+  if TL.lastShot then
+    local left = TL.SHOT_GAP - (GetTime() - TL.lastShot)
+    if left > d then d = left end
+  end
+  return d
+end
+TL.Delay = Delay
+-- Teil Dauer: beim Wechsel zum naechsten Teil (Bar.Mark) die Zeile fuer den alten Teil
+local function PartTick(jobs, i, final)
+  local marks = jobs.marks or {}
+  local cur
+  for _, m in ipairs(marks) do if m.at <= i then cur = m end end
+  if final then cur = nil end
+  if cur ~= jobs.partCur then
+    local old = jobs.partCur
+    if old and jobs.partT0 then
+      Log("TEST", ("Teil %s, Dauer %d s, Schritte %d"):format(tostring(old.name), math.floor(GetTime() - jobs.partT0 + 0.5), i - old.at))
+    end
+    jobs.partCur, jobs.partT0 = cur, GetTime()
+  end
+end
 -- Kontinent einer Karte (Kartentyp 2), fuer die Bilder der Weltkarte
 local function Continent(map)
   local n = 0
@@ -308,11 +346,34 @@ local function Jobs(p)
         if ok then Tree(_G.TaurenRouteBig, 6, out, "") end
         Log("TEST", ("Fenster %s: %s, %d ms, Speicher +%d KB, %d fps, %d Elemente, Takt %.1f ms, Rahmen %d, Seite %s"):format(v, ok and "ok" or ("Fehler " .. tostring(err)),
           math.floor(ms), math.floor(Mem() - m0), math.floor(GetFramerate() or 0), #out, tick, Count(_G.TaurenRouteBig), tostring(ns.BigView and ns.BigView())))
-        if p.baum ~= false then for _, l in ipairs(out) do Log("TESTBAUM", v .. " | " .. l) end end
+        -- 1.5.00020 (A124 2): Baum je Seite nur noch mit Paket baum = true (viele Zeilen, Pr nutzt nur die Zahl Elemente)
+        if p.baum == true then for _, l in ipairs(out) do Log("TESTBAUM", v .. " | " .. l) end end
         Shot("Fenster " .. v)
       end
-      -- 1.4zu (P201, K 01:50: Bilder in derselben Sekunde ueberschrieben sich): zwischen zwei Bildern mindestens 1.2 s
-      if shots then jobs[#jobs + 1] = function() end end
+      -- 1.4zu (P201): zwischen zwei Bildern mindestens 1.2 s, haelt jetzt Next ein (TL.SHOT_GAP)
+    end
+    -- 1.5.00020 (A123): Dungeon Seite neu, ein Dungeon mit Zugang oeffnen und alle Reiter zeigen (Quests, Schluessel, Route, Info)
+    local dTabs = { "quests", "keys", "route", "info" }
+    for ti, tk in ipairs(dTabs) do
+      jobs[#jobs + 1] = function()
+        local b = _G.TaurenRouteBig
+        local pg = b and b.pages and b.pages.dungeons
+        if ti == 1 then pcall(ns.ShowBig, "dungeons"); pg = b and b.pages and b.pages.dungeons end
+        if not (pg and pg.Open and pg.ShowTab and ns.dungeons) then Log("TEST", "Dungeon Seite " .. tk .. ": nicht da"); return end
+        if ti == 1 then
+          local pick
+          for _, d in ipairs(ns.dungeons) do if ns.ATTUNE and ns.ATTUNE[d.key] and #(d.quests or {}) > 0 then pick = d; break end end
+          pick = pick or ns.dungeons[1]
+          if pick then pcall(pg.Open, pick) end
+        end
+        local has = false
+        for _, t in ipairs(pg.tabs or {}) do if t.key == tk then has = true end end
+        local ok, err = true, nil
+        if has then pg.tab = tk; ok, err = pcall(pg.ShowTab) end
+        Log("TEST", ("Dungeon Seite Reiter %s: %s"):format(tk, not has and "fehlt" or (ok and "ok" or ("Fehler " .. tostring(err)))))
+        Shot("Dungeon " .. tk)
+        if ti == #dTabs and pg.Back then pcall(pg.Back) end
+      end
     end
     -- 1.4zp (M40): Fenster zu, kurz warten, fps ohne Fenster (faellt es nicht zurueck, laeuft etwas weiter)
     jobs[#jobs + 1] = function() if _G.TaurenRouteBig then _G.TaurenRouteBig:Hide() end end
@@ -326,7 +387,7 @@ local function Jobs(p)
     end
     -- 1.4zt (M40): 5 s warten, dann fps und Speicher; dann einmal aufraeumen (collectgarbage) und nochmal. Faellt der Speicher
     -- stark und kommen die fps zurueck, war es Muell (Test selbst oder Seiten), sonst laeuft etwas weiter
-    for _ = 1, 8 do jobs[#jobs + 1] = function() end end
+    jobs[#jobs + 1] = Pause(3)
     local gc0
     jobs[#jobs + 1] = function()
       gc0 = collectgarbage("count")
@@ -334,7 +395,7 @@ local function Jobs(p)
         math.floor(gc0)))
       collectgarbage("collect")
     end
-    for _ = 1, 4 do jobs[#jobs + 1] = function() end end
+    jobs[#jobs + 1] = Pause(1.5)
     jobs[#jobs + 1] = function()
       local gc1 = collectgarbage("count")
       Log("TEST", ("Nach Aufraeumen: %d fps, Addon %d KB, Lua gesamt %d KB (frei %d KB)"):format(math.floor(GetFramerate() or 0), math.floor(Mem()),
@@ -349,7 +410,6 @@ local function Jobs(p)
         if a and not arrowWas and not (ns.db and ns.db.paused) then a:Show() end
         Shot("Mini Fenster und Pfeil mit Balken")
       end
-      jobs[#jobs + 1] = function() end
       jobs[#jobs + 1] = function()
         local a = _G.TaurenRouteArrow
         if a and not arrowWas then a:Hide() end
@@ -389,7 +449,6 @@ local function Jobs(p)
         local mi = C_Map and C_Map.GetMapInfo and C_Map.GetMapInfo(e[1])
         Shot(("Karte %s %s %s (%s)"):format(e[2], tostring(e[1]), tostring(mi and mi.name or "?"), what))
       end
-      jobs[#jobs + 1] = function() end
     end
     if #list > 0 then jobs[#jobs + 1] = function() ns.lineBoost = nil; MapClose() end end
   end
@@ -419,8 +478,7 @@ local function Jobs(p)
       ns.db.keepTrack = key
       pcall(ns.ProfTrackCheck, "Test")
     end
-    jobs[#jobs + 1] = function() end
-    jobs[#jobs + 1] = function() end
+    jobs[#jobs + 1] = Pause(1.2)
     jobs[#jobs + 1] = function()
       if tp then
         if tp.key then
@@ -456,7 +514,6 @@ local function Jobs(p)
       Shot("Mini Fenster " .. tag)
     end
     jobs[#jobs + 1] = function() PauseLog("umgestellt") end
-    jobs[#jobs + 1] = function() end
     jobs[#jobs + 1] = function() if ns.SetPaused then ns.SetPaused(pausePrev) end end
     jobs[#jobs + 1] = function() PauseLog("zurueck") end
     -- Mein Weg: Figur steht still (zwei Messungen 2 s auseinander)
@@ -467,8 +524,7 @@ local function Jobs(p)
       pcall(ns.ShowBig, "weg")
     end
     jobs[#jobs + 1] = function() w1 = { ns.WegFigurPos and ns.WegFigurPos() } end
-    jobs[#jobs + 1] = function() end
-    jobs[#jobs + 1] = function() end
+    jobs[#jobs + 1] = Pause(2)
     jobs[#jobs + 1] = function()
       local w2 = { ns.WegFigurPos and ns.WegFigurPos() }
       local still = w1 and w1[1] == w2[1]
@@ -476,7 +532,7 @@ local function Jobs(p)
       -- Ausruestung Liste
       pcall(ns.ShowBig, "gear")
     end
-    jobs[#jobs + 1] = function() end
+    jobs[#jobs + 1] = Pause(1)
     jobs[#jobs + 1] = function()
       local n = 0
       for _ in pairs(ns.gearQuests or {}) do n = n + 1 end
@@ -539,6 +595,8 @@ local function Jobs(p)
         end
         Log("NAVITEST", ("%s | teile=%s | zeit=%d | punkte=%d | netz=%s | fehler= | ziel=%s | ms=%d"):format(tostring(nr), table.concat(parts, ","),
           math.floor(sec), pts, net and "ja" or "luft", tostring(z.name), math.floor(ms)))
+        -- 1.5.00003 (K 03:57 Punkt 2, M80 M81): dazu die Zonen Kette (NAVI_WEG, ohne Uebergang muss 0 sein)
+        if ns.NaviWegLog then pcall(ns.NaviWegLog, nv) end
       end
       -- 1.4zf (P199): Navi starten, Karte vom Ziel mit Weg offen, Bild, dann wieder zu (nur mit Schalter Bild bei Meldung)
       if ns.ShotOn and ns.ShotOn() then
@@ -670,28 +728,33 @@ function ns.TestStart()
   local jobs = Jobs(p)
   running = true
   Log("TEST", ("Start: Paket %s, %d Teile"):format(tostring(p.stand or "ohne"), #jobs))
+  TMark("Test")
+  local errN = 0
   ns.Print((TR"Test läuft, %d Teile. Bitte nicht kämpfen."):format(#jobs))
   local i = 0
   local function Next()
     if InCombatLockdown and InCombatLockdown() then
-      Log("TEST", ("Abbruch: Kampf nach %d von %d"):format(i, #jobs)); running = false; ns.lineBoost, ns.simKnownFP = nil, nil; if mapMax then MapClose() end; ns.Print(TR"Test abgebrochen (Kampf)."); Bar.Done(TR"Test abgebrochen (Kampf)"); return
+      Log("TEST", ("Abbruch: Kampf nach %d von %d"):format(i, #jobs)); TEnd("Test", "Abbruch Kampf"); running = false; ns.lineBoost, ns.simKnownFP = nil, nil; if mapMax then MapClose() end; ns.Print(TR"Test abgebrochen (Kampf)."); Bar.Done(TR"Test abgebrochen (Kampf)"); return
     end
     i = i + 1
     local job = jobs[i]
     if not job then
+      PartTick(jobs, i, true)
       running = false
       ns.lineBoost, ns.simKnownFP = nil, nil
       Log("TEST", "Ende")
+      TEnd("Test", errN == 0 and "ok" or (errN .. " Teile mit Fehler"))
       ns.Print(TR"Test fertig, Ergebnis steht im Log.")
       Bar.Done()
       if not (ns.TestAlleRunning and ns.TestAlleRunning()) then ns.TestFreigeben("Test") end
       return
     end
     Bar.Step(jobs, i)
-    local ok, err = pcall(job)
-    if not ok then Log("TEST", ("Teil %d Fehler: %s"):format(i, tostring(err))) end
+    PartTick(jobs, i)
+    local ok, err, w = pcall(job)
+    if not ok then errN = errN + 1; Log("TEST", ("Teil %d Fehler: %s"):format(i, tostring(err))) end
     -- 1.4zzb: Warte Teile, die nichts mehr zu tun haben, gleich ueberspringen
-    C_Timer.After((ok and err == "skip") and 0 or TL.STEP_S, Next)
+    C_Timer.After(Delay(ok, err, w), Next)
   end
   C_Timer.After(0.2, Next)
 end
@@ -809,7 +872,6 @@ function ns.KartenTestStart(hier)
       jobs[#jobs + 1] = function()
         if worst then Shot(("Karten Test Zone %s, Ziel %d groesster Umweg %.2f"):format(tostring(zone), worst.k, worst.um)) end
       end
-      jobs[#jobs + 1] = function() end
       jobs[#jobs + 1] = function()
         ns.lineBoost = nil
         MapClose()
@@ -824,6 +886,8 @@ function ns.KartenTestStart(hier)
   ktRunning = true
   Log("TEST", ("Karten Test Start%s: Paket %s, Zonen %d bis %d, Raster %d, %d Teile"):format(hier and " (hier pruefen)" or "", tostring(Paket().stand or "ohne"), from, #kn.zonen, n, #jobs))
   ns.Print((TR"Karten Test läuft, %d Teile. Bitte nicht kämpfen."):format(#jobs))
+  local ktName = hier and "Hier pruefen" or "Karten Test"
+  TMark(ktName)
   local i = 0
   local function Next()
     if InCombatLockdown and InCombatLockdown() then
@@ -831,6 +895,7 @@ function ns.KartenTestStart(hier)
       if mapMax then MapClose() end
       Log("TEST", ("Karten Test Abbruch: Kampf nach %d von %d, weiter ab Zone %s"):format(i, #jobs, tostring(db and db.kartenTest and db.kartenTest.zi or "?")))
       ktRunning = false
+      TEnd(ktName, "Abbruch Kampf")
       ns.Print(TR"Karten Test abgebrochen (Kampf). Nochmal starten macht ab dieser Zone weiter.")
       Bar.Done(TR"Karten Test abgebrochen (Kampf)")
       return
@@ -840,17 +905,19 @@ function ns.KartenTestStart(hier)
     if not job then
       ktRunning = false
       Log("TEST", "Karten Test Ende")
+      TEnd(ktName, "ok")
       ns.Print(TR"Karten Test fertig, Ergebnis steht im Log.")
       Bar.Done()
       ns.TestFreigeben("Karten Test")
       return
     end
     Bar.Step(jobs, i)
-    local ok, err = pcall(job)
+    local ok, err, w = pcall(job)
     if not ok then ns.naviFromTest = nil; Log("TEST", ("Karten Test Teil %d Fehler: %s"):format(i, tostring(err))) end
     -- 1.4zzl (M53, Pr BER 03:00: Karten Test +200 MB je 5 Min Muell vom Weg Rechnen): nach jedem Paket ein Stueck aufraeumen
     if TL.KT_GC_KB and TL.KT_GC_KB > 0 then collectgarbage("step", TL.KT_GC_KB) end
-    C_Timer.After(TL.STEP_S, Next)
+    -- 1.5.00020 (A124): Karten Test rechnet je Schritt viel, darum eigener Takt 0.4 s (vorher 0.6), Bilder mit SHOT_GAP
+    C_Timer.After(math.max(TL.KT_STEP_S or 0.4, Delay(ok, err, w)), Next)
   end
   C_Timer.After(0.2, Next)
 end
@@ -895,6 +962,7 @@ end
 -- Mit Bild bei Meldung: die geplante Route als Vorschau auf der grossen Karte (ns.profPreview), danach weg.
 ------------------------------------------------------------
 ns.TL.SZEN_WAIT_S = 120
+ns.TL.SZEN_CALC_MS = 40
 function ns.SzenarioJobs(list, jobs, pk)
   for si, sc in ipairs(list) do
     if type(sc) == "table" and sc.map and sc.x and sc.y and sc.level then
@@ -924,12 +992,17 @@ function ns.SzenarioJobs(list, jobs, pk)
         res.fp = nfp
         local L = tonumber(sc.level) or 1
         local sim = { L = L, xp = ns.xpTotal and ns.xpTotal[L] or 0, map = sc.map, x = sc.x, y = sc.y, done = done, log = log,
-          trained = L, bind = type(sc.ruhestein) == "table" and sc.ruhestein or nil, prog = prog }
+          trained = L, bind = type(sc.ruhestein) == "table" and sc.ruhestein or nil, prog = prog,
+          nurSzenario = true }   -- 1.5.00122 (A553 3): nur die erledigten Quests des Szenarios, nicht die echten des Charakters
         Log("SZENARIO", ("%s | start | level=%d | ort=%s %.3f,%.3f | log=%d | fertig=%d | erledigt=%d | fp=%s"):format(name, L, tostring(sc.map), sc.x, sc.y,
           (function() local c = 0 for _ in pairs(log) do c = c + 1 end return c end)(), (function() local c = 0 for _ in pairs(prog) do c = c + 1 end return c end)(),
           #(sc.erledigt or {}), nfp))
         if not ns.Optimize then res.err = "kein ns.Optimize"; return end
-        local ok, err = pcall(ns.Optimize, tonumber(sc.ziel) or (L + 3), function(opt) res.opt = opt or false end, { sim = sim })
+        -- 1.5.00021 (A132 2): Szenario rechnet mit TL.SZEN_CALC_MS je Bild (statt 12), fps fallen kurz, Test laeuft eh ohne Kampf
+        ns.testCalcMs = ns.TL.SZEN_CALC_MS
+        if ns.TestLogWhy then ns.TestLogWhy("Test Szenario") end   -- 1.5.00029 (Review D1.8): sonst "ohne bekannten Anlass"
+        local ok, err = pcall(ns.Optimize, tonumber(sc.ziel) or (L + 3), function(opt) res.opt = opt or false; ns.testCalcMs = nil end, { sim = sim })
+        if not ok then ns.testCalcMs = nil end
         if not ok then res.err = tostring(err) end
       end
       -- warten, bis die Rechnung fertig ist (in Stuecken), hoechstens SZEN_WAIT_S
@@ -938,6 +1011,7 @@ function ns.SzenarioJobs(list, jobs, pk)
         jobs[#jobs + 1] = function() if res and (res.opt ~= nil or res.err) then return "skip" end end
       end
       jobs[#jobs + 1] = function()
+        ns.testCalcMs = nil
         if not res then return end
         -- Flugpunkte wieder die echten (auch bei Fehler oder Zeit um)
         if ns.simKnownFP then ns.simKnownFP, ns.simFPRev = nil, (ns.simFPRev or 0) + 1 end
@@ -982,7 +1056,6 @@ function ns.SzenarioJobs(list, jobs, pk)
           if ns.Draw then pcall(ns.Draw) end
         end
         jobs[#jobs + 1] = function() if res and res.ok then Shot(("Szenario %s Route"):format(name)) end end
-        jobs[#jobs + 1] = function() end
         jobs[#jobs + 1] = function()
           ns.profPreview, ns.lineBoost = nil, nil
           MapClose()
@@ -1092,9 +1165,26 @@ function ns.FunktionJobs(p, jobs)
       F("Service " .. kind, good and "ok" or "ROT", ("%s, %d yd, %s"):format(tostring(best.name), math.floor(d or 0), good and ("Weg %d s, %d Teile"):format(math.floor(nv.total or 0), #nv.legs) or tostring(ok and why or nv)))
     end
   end
+  -- 1.5.00020 (A124 1): Level Route Schalter (A116, nur lesen, nie umschalten), geheime Werte (A121), Staerke (Elite Abstand)
+  jobs[#jobs + 1] = function()
+    if ns.LevelAusOn then
+      F("Level Route Schalter", "ok", ("Level Route %s, Umschalten %s, Menue nur Test Addon %s"):format(ns.LevelAusOn() and "deaktiviert" or "aktiviert",
+        ns.LevelAusToggle and "da" or "fehlt", tostring(ns.TestAvailable())))
+    else F("Level Route Schalter", "ROT", "ns.LevelAusOn fehlt") end
+    local A = ns.Api
+    if not (A and A.U and A.Num) then F("Geheime Werte", "ROT", "ns.Api.U oder ns.Api.Num fehlt"); return end
+    local okH, h = pcall(function() return A.Num((A.U(UnitHealth, "player"))) end)
+    local okT, t = pcall(function() return A.Num((A.U(UnitHealth, "target"))) end)
+    F("Geheime Werte", (okH and okT) and "ok" or "ROT", ("issecretvalue %s, Leben ich %s, Ziel %s"):format(type(_G.issecretvalue) == "function" and "da" or "nicht da",
+      okH and tostring(h) or ("Fehler " .. tostring(h)), okT and tostring(t) or ("Fehler " .. tostring(t))))
+    if ns.EliteGap then
+      local okE, g = pcall(ns.EliteGap)
+      F("Staerke", okE and "ok" or "ROT", ("Elite Abstand %s"):format(tostring(g)))
+    end
+  end
   -- 6 Dungeon Touren nur rechnen
   jobs[#jobs + 1] = function() if ns.BuildDungeonIndex then pcall(ns.BuildDungeonIndex, function() end) end end
-  jobs[#jobs + 1] = function() end
+  jobs[#jobs + 1] = Pause(1)
   jobs[#jobs + 1] = function()
     local list = ns.dungeons
     if type(list) ~= "table" or not ns.DungeonRoute then F("Dungeon Touren", "uebersprungen", "Liste noch nicht da"); return end
@@ -1149,6 +1239,138 @@ function ns.FunktionJobs(p, jobs)
   end
   jobs[#jobs + 1] = function() F("Gefahr Stelle", "uebersprungen", "setzen rechnet die Route neu") end
   jobs[#jobs + 1] = function() F("Englisch", "uebersprungen", "prueft Pr auf dem PC (TR Texte gegen Locale_enUS)") end
+  -- 1.5.00025 (A180, S 13:33: Test Addon auf den neuen Stand): neue Teile seit 1.5.00022 einmal pruefen, nur lesen oder kurz zeigen
+  jobs[#jobs + 1] = function()
+    local Z = ns.ZELT_ERINNERUNG
+    if not (Z and ns.ZeltHinweis) then F("Zelt Erinnerung", "ROT", "ZeltErinnerung.lua fehlt"); return end
+    local ok = pcall(ns.ZeltHinweis, "Test: Zelt Hinweis (kommt sonst nur wenn der Bonus aus ist)")
+    F("Zelt Erinnerung", ok and "ok" or "ROT", ("Hinweis gezeigt %s, an %s, Zelt ID %s, Schlafsack Item %s"):format(tostring(ok),
+      tostring(not (db and db.zeltErinnerung == false)), tostring(Z.ZELT_SPELL and Z.ZELT_SPELL[1]), tostring(Z.SACK_ITEM and Z.SACK_ITEM[1])))
+  end
+  jobs[#jobs + 1] = function()
+    F("Beruf Tipp", ns.BerufTippShow and "ok" or "ROT", ("da %s, schon gezeigt %s (nicht geoeffnet im Test)"):format(tostring(ns.BerufTippShow ~= nil), tostring(db and db.berufTipp ~= nil)))
+  end
+  jobs[#jobs + 1] = function()
+    local n, w = 0, 0
+    for _, g in ipairs(ns.gearQuests or {}) do n = n + 1; for _, it in ipairs(g.items or {}) do if type(it.loc) == "string" and it.loc:find("WEAPON") then w = w + 1 end end end
+    F("Belohnungen", ns.BELOHNUNG_PLAN_T and "ok" or "ROT", ("Suche nach Login und Level %s, Upgrade Quests %d, davon Waffen Items %d"):format(ns.BELOHNUNG_PLAN_T and "an" or "fehlt", n, w))
+  end
+  jobs[#jobs + 1] = function()
+    if not (ns.SHOP_HINWEIS and ns.ShoppingList) then F("Material Hinweis", "ROT", "fehlt"); return end
+    local ok, list = pcall(ns.ShoppingList)
+    local n, ah = 0, 0
+    if ok and type(list) == "table" then for _, e in ipairs(list) do n = n + 1; if e.ah then ah = ah + 1 end end end
+    F("Material Hinweis", ok and "ok" or "ROT", ("Material %d, davon nur Auktionshaus %d, Chat Zeilen %s, Fenster am Auktionshaus bis %d yd"):format(n, ah,
+      ns.SHOP_CHAT == true and "an" or "aus", ns.SHOP_HINWEIS.NAH_YD or 0))
+  end
+  jobs[#jobs + 1] = function()
+    local L = _G.ForeverWegweiserTestLog
+    local meta = (C_AddOns and C_AddOns.GetAddOnMetadata) or GetAddOnMetadata
+    local ver = tostring(meta and meta(ADDON, "Version") or "?")
+    local ns_ = 0
+    if type(L) == "table" and type(L.sess) == "table" then for _ in pairs(L.sess) do ns_ = ns_ + 1 end end
+    local tv = _G.KZLG_TEST and _G.KZLG_TEST.version
+    F("Log und Test Addon", (type(L) == "table" and L.ver == ver) and "ok" or "ROT", ("Log Addon %s, Log Version %s, Addon %s, Sitzungen im Log %d, Test Addon Version %s%s"):format(
+      type(L) == "table" and "da" or "fehlt", tostring(type(L) == "table" and L.ver), ver, ns_, tostring(tv), (tv and tv ~= ver) and " (ALT)" or ""))
+  end
+  -- 1.5.00106 (A507 2, K 03.12. 00:52): Pruef Schritte fuer die Fixes dieser Nacht. Jede Zeile FUNKTION | Name | ok oder ROT | Werte
+  -- (ok/ROT wie die anderen Funktions Tests, Pr liest es). Nur rechnen und lesen, nichts aendert die Route.
+  -- A1 Schiff 14 Steg Positionen (1.5.00102)
+  jobs[#jobs + 1] = function()
+    local l14
+    for _, l in ipairs(ns.travelLinks or {}) do if l.id == 14 then l14 = l end end
+    if not (l14 and ns.TravelEndpoint) then F("A1 Schiff 14 Steg", "ROT", "Linie 14 fehlt"); return end
+    local ea, eb = ns.TravelEndpoint(l14.a, l14.b[1]), ns.TravelEndpoint(l14.b, l14.a[1])
+    F("A1 Schiff 14 Steg", (ea and eb) and "ok" or "ROT", ("Flusslande %s, Tanaris %s"):format(ea and ("%d %.3f,%.3f"):format(ea.map, ea.x or 0, ea.y or 0) or "fehlt",
+      eb and ("%d %.3f,%.3f"):format(eb.map, eb.x or 0, eb.y or 0) or "fehlt"))
+  end
+  -- A2 Navi nach Flusslande Rog'mar (Horde) bzw Burg Farholde (Allianz): Weg rechnen, Teile ins Log
+  jobs[#jobs + 1] = function()
+    if not ns.NaviPlan then F("A2 Navi Flusslande", "ROT", "kein Navi"); return end
+    local horde = (UnitFactionGroup and UnitFactionGroup("player")) ~= "Alliance"
+    local x, y, nm = 0.596, 0.451, "Rog'mar"
+    if not horde then x, y, nm = 0.606, 0.816, "Burg Farholde" end
+    local ok, nv = pcall(ns.NaviPlan, 2548, x, y, nm)
+    if not (ok and type(nv) == "table" and nv.legs) then F("A2 Navi Flusslande", "ROT", ok and "kein Weg" or tostring(nv)); return end
+    local parts, schiff = {}, false
+    for _, lg in ipairs(nv.legs) do
+      parts[#parts + 1] = tostring(lg.kind)
+      if lg.kind == "ride" and lg.l and lg.l.id == 14 then schiff = true end
+    end
+    F("A2 Navi Flusslande", "ok", ("Ziel %s, ca %d s, Schiff 14 im Weg %s, Teile %s"):format(nm, math.floor(nv.total or 0), schiff and "ja" or "nein", table.concat(parts, ",")))
+  end
+  -- A3 Abfahrt Schiff 14 aus Nauticus (Anzeige im Mini Fenster nimmt dieselbe Zeit)
+  jobs[#jobs + 1] = function()
+    if not ns.TravelDeparts then F("A3 Abfahrt Schiff 14", "ROT", "fehlt"); return end
+    local wa = ns.TravelDeparts(14, "a")
+    local wb, ride, rtt = ns.TravelDeparts(14, "b")
+    F("A3 Abfahrt Schiff 14", (wa or wb) and "ok" or "ROT", ("Nauticus %s | ab Flusslande in %s s, ab Tanaris in %s s, Fahrt %s s, Umlauf %s s"):format(
+      ns.HasNauticus and (ns.HasNauticus() and "da" or "fehlt") or "?", wa and math.floor(wa) or "-", wb and math.floor(wb) or "-",
+      ride and math.floor(ride) or "-", rtt and math.floor(rtt) or "-"))
+  end
+  -- A4 Nauticus fuer alle Linien (Abfahrt in s), zum Vergleich mit der Anzeige im Spiel
+  jobs[#jobs + 1] = function()
+    if not ns.TravelDeparts then return end
+    local parts, n, ok = {}, 0, 0
+    for _, l in ipairs(ns.travelLinks or {}) do
+      if not l.tram and l.rtt and l.rtt > 0 and (not ns.TravelUsable or ns.TravelUsable(l)) then
+        n = n + 1
+        local w = ns.TravelDeparts(l.id, "a", l.idx)
+        if w then ok = ok + 1 end
+        parts[#parts + 1] = ("%s %s %s"):format(tostring(l.id), tostring(l.a[4] or "?"), w and (math.floor(w) .. " s") or "-")
+      end
+    end
+    F("A4 Nauticus Linien", (n > 0 and ok > 0) and "ok" or "ROT", ("%d von %d Linien mit Takt | %s"):format(ok, n, table.concat(parts, "; ")))
+  end
+  -- A5 Flugzeiten aus den Spieldaten: von der Hauptstadt zu allen Flugpunkten deiner Fraktion, welche ohne Zeit sind
+  jobs[#jobs + 1] = function()
+    local T = rawget(_G, "FWW_AUTO_TAXI")
+    if not (T and T.knoten and ns.TaxiTime) then F("A5 Flugzeiten", "ROT", "keine Flugdaten"); return end
+    local horde = (UnitFactionGroup and UnitFactionGroup("player")) ~= "Alliance"
+    local von = horde and 3310 or 352 -- Doras Orgrimmar, Dungar Longdrink Sturmwind
+    local f = horde and "H" or "A"
+    local n, ohne, namen = 0, 0, {}
+    for _, k in pairs(T.knoten) do
+      if type(k) == "table" and type(k[4]) == "string" and k[4]:find(f) and (tonumber(k[11]) or 0) > 0 and k[11] ~= von then
+        n = n + 1
+        local t = ns.TaxiTime(von, k[11])
+        if type(t) ~= "number" then ohne = ohne + 1; if #namen < 12 then namen[#namen + 1] = tostring(k[6] ~= "" and k[6] or k[5]) end end
+      end
+    end
+    F("A5 Flugzeiten", ohne == 0 and "ok" or "gelb", ("von %s: %d Flugpunkte, ohne Zeit %d%s (ohne Zeit heisst: Strecke nicht in den Daten oder nicht ueber deine Flugpunkte)"):format(
+      horde and "Orgrimmar" or "Sturmwind", n, ohne, #namen > 0 and (": " .. table.concat(namen, ", ")) or ""))
+  end
+  -- A6 Notizfenster aus: Log schreibt weiter (A505)
+  jobs[#jobs + 1] = function()
+    if not (db and ns.TestLogActive and ns.TesterBoxUpdate) then F("A6 Notizfenster und Log", "uebersprungen", "Log Addon fehlt"); return end
+    local was, vor = db.testerBox, ns.TestLogActive()
+    db.testerBox = false; pcall(ns.TesterBoxUpdate)
+    local nach = ns.TestLogActive()
+    db.testerBox = was; pcall(ns.TesterBoxUpdate)
+    F("A6 Notizfenster und Log", (vor == nach) and "ok" or "ROT", ("Log vorher %s, mit Notizfenster aus %s, Notizfenster wieder wie vorher"):format(tostring(vor), tostring(nach)))
+  end
+  -- A7 feste Startroute: Schalter, Daten, Stand dieses Charakters
+  jobs[#jobs + 1] = function()
+    local n = 0
+    for _ in pairs(ns.FESTE_ROUTEN or {}) do n = n + 1 end
+    F("A7 Feste Startroute", (n > 0) and "ok" or "ROT", ("Routen %d, Schalter %s, laeuft jetzt %s, Zeiger %s, fertig %s"):format(n, (db and db.festAus) and "aus" or "an",
+      tostring(ns.festKey or "-"), tostring(db and db.festI or "-"), (db and type(db.festFertig) == "table") and (function() local t = {} for k in pairs(db.festFertig) do t[#t + 1] = k end return table.concat(t, ",") end)() or "-"))
+  end
+  -- A8 Popup Gegenfraktion: gerechnet ohne Fenster (Zeit eigene Fraktion gegen mit anderer Fraktion nach Flusslande und Theramore oder Ratschet)
+  jobs[#jobs + 1] = function()
+    if not (ns.NAVI_GEGEN and ns.NaviPlan) then F("A8 Popup Gegenfraktion", "ROT", "fehlt"); return end
+    local ziele = { { 2548, 0.596, 0.451, "Flusslande" }, { 1445, 0.676, 0.512, "Theramore" }, { 1434, 0.316, 0.29, "Grom'gol" } }
+    local parts = {}
+    for _, z in ipairs(ziele) do
+      ns.navGegen = nil
+      local ok1, a = pcall(ns.NaviPlan, z[1], z[2], z[3], z[4])
+      ns.navGegen = true
+      local ok2, b = pcall(ns.NaviPlan, z[1], z[2], z[3], z[4])
+      ns.navGegen = nil
+      parts[#parts + 1] = ("%s eigene %s s, mit anderer %s s"):format(z[4], ok1 and a and math.floor(a.total or 0) or "-", ok2 and b and math.floor(b.total or 0) or "-")
+    end
+    F("A8 Popup Gegenfraktion", "ok", table.concat(parts, " | ") .. " (Fenster kommt nur beim Wegpunkt setzen, ab 60 s und 15 Prozent schneller)")
+  end
 end
 
 ------------------------------------------------------------
@@ -1212,11 +1434,13 @@ function ns.TestAlleStart()
   end
   alleRunning = true
   Log("TEST", ("Alle Tests Start: %d Teile"):format(#list))
+  TMark("Alle Tests")
   local k = 0
   local function Next()
     if InCombatLockdown and InCombatLockdown() then
       alleRunning = false
       Log("TEST", ("Alle Tests Abbruch: Kampf bei Teil %d von %d"):format(k, #list))
+      TEnd("Alle Tests", "Abbruch Kampf")
       ns.Print(TR"Alle Tests abgebrochen (Kampf). Nochmal starten macht weiter.")
       return
     end
@@ -1225,6 +1449,7 @@ function ns.TestAlleStart()
     if not t then
       alleRunning = false
       Log("TEST", "Alle Tests Ende")
+      TEnd("Alle Tests", "ok")
       ns.Print(TR"Alle Tests fertig, Ergebnis steht im Log.")
       return
     end

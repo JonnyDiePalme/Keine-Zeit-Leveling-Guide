@@ -2,8 +2,8 @@
 ## Title: Keine Zeit Leveling Guide
 ## Notes: Keine Zeit Leveling Guide: Leveling Route fuer WoW Forever mit Pfeil, Mini Fenster, Karte, Tempo Regler, Zielen und Gruppen Sync
 ## Author: jonnydiepalme
-## Version: 1.5
-## X-Bau: 1.5f
+## Version: 1.6
+## X-Bau: 1.5.00040b
 ## X-License: GPL-3.0-or-later, see LICENSE.txt
 ## OptionalDeps: TaurenRoute, QuestieDB, NauticusClassicResurrected, ElvUI, Questie, OpenMap, GatherMate2, AtlasLootClassic, AtlasLootContinued, Auctionator, Leatrix_Maps, Leatrix_Plus, TomTom, RXPGuides, ZygorGuidesViewerClassic, WeakAuras, Details, Plater, DBM-Core, BigWigs, TradeSkillMaster, Baganator, Syndicator, Bagnon, pfQuest, Bartender4, Dominos, Prat-3.0, Altoholic, DataStore, Armory, AtlasLoot, Gargul, NovaWorldBuffs, NovaInstanceTracker, RareScanner, VuhDo, MRT, Decursive, Dejunk, WIM, OmniCC, LoonBestInSlot, Guild_Roster_Manager
 ## SavedVariables: KeineZeitLevelingGuideDB
@@ -20,17 +20,25 @@ Core.lua
 Deps.lua
 Unlocks.lua
 UI.lua
+LevelAus.lua
 Notice.lua
 Daten\Konfig.lua
+Gebiet.lua
+GebietPfeil.lua
 Arrow.lua
 Quest.lua
 QuestieBridge.lua
 Daten\FWW_Daten_Korrektur.lua
+Daten\FWW_Daten_ATT.lua
+Daten\FWW_Daten_Polestar.lua
+Daten\FWW_Quest_Belohnung.lua
 Daten\FWW_Reittiere.lua
 Daten\FWW_Fisch_Gebiete.lua
 Daten\FWW_Gelernt.lua
 Daten\FWW_Stat_Gewichte.lua
 Daten\FWW_Rezepte.lua
+Daten\FWW_Entdecken.lua
+Daten\FWW_Geber_Korrektur.lua
 Daten\FWW_Quest_Drops.lua
 DatenKorrektur.lua
 TrainerData.lua
@@ -44,6 +52,7 @@ Karte.lua
 Karte\Laden_Vor.lua
 Karte\Laden_Mitte.lua
 Karte\Forever\Kopf.lua
+Karte\FWW_Anbindung.lua
 Karte\Forever\Zonen\Z1412.lua
 Karte\Forever\Zonen\Z1416.lua
 Karte\Forever\Zonen\Z1417.lua
@@ -89,24 +98,36 @@ Karte\Forever\Zonen\Z2548.lua
 Karte\Forever\Zonen\Z2652.lua
 Karte\Forever\Zonen\Z2665.lua
 Karte\Forever\Flug.lua
+Karte\Forever\FlugS.lua
 Karte\Forever\Ausloeser.lua
 Karte\Forever\Stadt.lua
 Karte\Forever\Friedhof.lua
 Karte\Forever\Ersatz.lua
 Karte\Forever\Punkte.lua
+Karte\Forever\Hoehlen.lua
+Karte\Forever\Startgebiete.lua
 Karte\Server.lua
 Karte\Zauber.lua
 Karte\Laden_Ende.lua
 Ways.lua
 Sync.lua
 EliteLernen.lua
+FesteRouten.lua
 Optimizer.lua
+ItemStart.lua
+Staerke.lua
+BerufTipp.lua
+BelohnungPlan.lua
+ZeltErinnerung.lua
+StartDrops.lua
+MiniSim.lua
 Tours.lua
 Dungeons.lua
 Rep.lua
 Gold.lua
 Farm.lua
 BerufeData.lua
+Daten\FWW_Fundorte.lua
 Berufe.lua
 Sell.lua
 Gear.lua
@@ -127,8 +148,10 @@ GroupRoute.lua
 Extras.lua
 Share.lua
 Teilen.lua
+FlugLernen.lua
 Ledger.lua
 StatsExtra.lua
+DungeonAlle.lua
 CharTab.lua
 WegFigur.lua
 Help.lua

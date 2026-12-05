@@ -48,6 +48,7 @@ local function Chk(s)
   for i = 1, #s do h = (h * 31 + s:byte(i)) % 65521 end
   return h
 end
+ns.TeilenChk = Chk   -- 1.5.00003 (K A003): fuer Sim und Tests, Pruefsumme eines Pakets
 
 -- Plausibel? je Art. Gibt true oder false, Grund
 local CHECK = {}
@@ -125,6 +126,13 @@ OWN.k = function()
   return out
 end
 
+-- 1.5.00002 (M82): weitere Art von aussen anmelden (Pruefung und eigene Werte), zb Flugmeister in FlugLernen.lua
+function ns.DataShareAddKind(kind, check, own)
+  if type(kind) ~= "string" or #kind ~= 1 or CHECK[kind] then return false end
+  CHECK[kind], OWN[kind] = check, own
+  return true
+end
+
 -- Wert aus geteilten Daten: Median, Zahl der Absender
 function ns.SharedValue(kind, key)
   local S = Store()
@@ -153,14 +161,38 @@ local function Pack(kind, list)
 end
 
 -- senden: alle Arten, je MAX_ENTRIES ein Paket (die mit den meisten Kills zuerst ist bei k nicht noetig, alles gleich)
-local function SendAll()
-  if not (Enabled() and ns.SyncQueue) then return end
+-- 1.5.00003 (LANGSAM Teilen.lua Senden, S Log 002655): je Art ein eigener Takt (SEND_GAP_S auseinander), nicht alles auf einmal
+DS.SEND_GAP_S = 1
+-- 1.5.00003 (Idee aus der GuildCrafts Erfahrung, addon_ideen.md, nichts kopiert): nie im Kampf senden (spaeter nochmal),
+-- zufaellige Wartezeit gegen Sende Sturm, nur geaenderte Eintraege, alles nur alle VOLL_H Stunden (fremde Werte verfallen
+-- sonst nach KEEP_DAYS)
+DS.KAMPF_WARTE_S, DS.ZUFALL_S, DS.VOLL_H = 15, 90, 24
+local function InFight() return (InCombatLockdown and InCombatLockdown()) or (UnitAffectingCombat and ns.Api and ns.Api.U(UnitAffectingCombat, "player")) end
+local function SentStore()
+  local db = ns.db
+  if not db then return nil end
+  db.dataSentSig = db.dataSentSig or {}
+  return db.dataSentSig
+end
+local function SendKind(kind, fn, tries)
+  if not (Enabled() and ns.SyncQueue) then return 0 end
+  if InFight() then
+    if (tries or 0) < 20 and C_Timer and C_Timer.After then C_Timer.After(DS.KAMPF_WARTE_S, function() pcall(SendKind, kind, fn, (tries or 0) + 1) end) end
+    return 0
+  end
   local nP = 0
-  for kind, fn in pairs(OWN) do
+  do
     local ok, vals = pcall(fn)
     if ok and vals then
+      local SS = SentStore()
+      local mem = SS and SS[kind]
+      local now = time and time() or 0
+      local voll = not (type(mem) == "table" and mem.t and now - mem.t < DS.VOLL_H * 3600)
+      if voll or type(mem) ~= "table" then mem = { t = now, v = {} }; if SS then SS[kind] = mem end end
       local list = {}
-      for key, v in pairs(vals) do list[#list + 1] = { key, v } end
+      for key, v in pairs(vals) do
+        if voll or mem.v[key] ~= v then list[#list + 1] = { key, v }; mem.v[key] = v end
+      end
       table.sort(list, function(a, b) return a[1] < b[1] end)
       for i = 1, #list, DS.MAX_ENTRIES do
         local chunk = {}
@@ -170,7 +202,19 @@ local function SendAll()
       end
     end
   end
-  if nP > 0 then Log(("raus %d Pakete"):format(nP)) end
+  if nP > 0 then Log(("raus %s %d Pakete%s"):format(kind, nP, (tries or 0) > 0 and " (nach Kampf)" or "")) end
+  return nP
+end
+local function SendAll()
+  if not (Enabled() and ns.SyncQueue) then return end
+  local kinds = {}
+  for kind in pairs(OWN) do kinds[#kinds + 1] = kind end
+  table.sort(kinds)
+  for i, kind in ipairs(kinds) do
+    local fn = OWN[kind]
+    if C_Timer and C_Timer.After then C_Timer.After((i - 1) * DS.SEND_GAP_S, function() pcall(SendKind, kind, fn) end)
+    else pcall(SendKind, kind, fn) end
+  end
 end
 ns.DataShareSend = SendAll
 
@@ -369,8 +413,12 @@ do
     if ns.BookApplyFound then pcall(ns.BookApplyFound) end
     -- 1.4zzg (M51, S 17:16): sammeln und teilen auch in der Pause
     if ns.ProfMeasTick and ns.Ticker then ns.Ticker(ns.PROF_MEAS.TICK_S, function() pcall(ns.ProfMeasTick) end, nil, true) end
-    if C_Timer and C_Timer.After then C_Timer.After(DS.FIRST_S, function() pcall(SendAll) end) end
-    if ns.Ticker then ns.Ticker(DS.EVERY_S, function() pcall(SendAll) end, nil, true) end
+    -- 1.5.00003: zufaellige Wartezeit (alle loggen um die gleiche Zeit ein, Server Neustart)
+    local rnd = math.random and math.random(0, DS.ZUFALL_S) or 0
+    if C_Timer and C_Timer.After then C_Timer.After(DS.FIRST_S + rnd, function()
+      pcall(SendAll)
+      if ns.Ticker then ns.Ticker(DS.EVERY_S, function() pcall(SendAll) end, nil, true) end
+    end) elseif ns.Ticker then ns.Ticker(DS.EVERY_S, function() pcall(SendAll) end, nil, true) end
   end)
 end
 

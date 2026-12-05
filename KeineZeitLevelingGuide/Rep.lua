@@ -288,6 +288,14 @@ ns.KILLREP = {
 
 local lastKill, pendingRep = nil, {}
 local function FactionIdByName(name)
+  -- 1.5.00031 (A250): Forever hat GetNumFactions und GetFactionInfo nicht mehr, nur C_Reputation
+  if not (GetNumFactions and GetFactionInfo) and C_Reputation and C_Reputation.GetNumFactions and C_Reputation.GetFactionDataByIndex then
+    for i = 1, (C_Reputation.GetNumFactions() or 0) do
+      local d = C_Reputation.GetFactionDataByIndex(i)
+      if d and d.name == name and not d.isHeader then return d.factionID end
+    end
+    return
+  end
   if not (GetNumFactions and GetFactionInfo) then return end
   for i = 1, GetNumFactions() do
     local n, _, _, _, _, _, _, _, isHeader, _, _, _, _, fid = GetFactionInfo(i)

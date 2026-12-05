@@ -21,6 +21,50 @@ local HINT_GONE_S = 900
 -- NOTE.BACK_S lang, darf sie spaeter wieder kommen. Unterwegs (Flug, Schiff, Zeppelin, Tiefenbahn, Laden): keine Karten
 ns.NOTE = { MAX_S = 300, BACK_S = 60, IDLE_S = 900 }
 local seenAt, lastSeen, logged = {}, {}, {}
+-- 1.5.00114 (A536, S 22:50: "Max Level: alle offenen Quests nachholen?" und "Raid Symbole ... gesperrt" kamen nach jedem Reload
+-- und nach Navi Ende wieder, "Flugpunkt holen" alle paar Min): Ausblenden pro Charakter gemerkt (db.svcSnooze.noteHide, auch
+-- ueber Reload). NOTE.TAG Karten hoechstens einmal am Tag (nach MAX_S oder x bis Mitternacht weg). Alle anderen: nach MAX_S
+-- NOTE.RUHE_S Ruhe, nach x bis sich der Text aendert (Zustand anders = neuer Schluessel), hoechstens NOTE.X_S
+ns.NOTE.TAG = { rest60 = true, raidblock = true }
+ns.NOTE.RUHE_S = 3600
+ns.NOTE.X_S = 86400
+local function NoteK(e) return tostring(e.kind) .. ":" .. tostring(e.key or e.text) end
+local function BisMitternacht()
+  local d = date and date("*t")
+  if not d then return 86400 end
+  return (23 - d.hour) * 3600 + (59 - d.min) * 60 + (60 - d.sec)
+end
+local function HideTab()
+  local db = ns.db
+  if not db then return nil end
+  db.svcSnooze = db.svcSnooze or {}
+  local H = db.svcSnooze.noteHide
+  if type(H) ~= "table" then H = {}; db.svcSnooze.noteHide = H end
+  return H
+end
+local function NoteHidden(e)
+  local H = HideTab()
+  local u = H and H[NoteK(e)]
+  if not u then return false end
+  if (time and time() or 0) >= u then H[NoteK(e)] = nil; return false end
+  return true
+end
+-- 1.5.00122 (A553 1, S Test 16:51): auch fuers Mini Fenster (Hints.lua HintListShown), dort stand die Karte nach x und Reload wieder
+ns.NoteHiddenE = NoteHidden
+-- why: "zeit" (nach MAX_S von selbst weg) oder "x"
+function ns.NoteHide(e, why)
+  local H = HideTab()
+  if not (H and e) then return end
+  local now = time and time() or 0
+  local tag = ns.NOTE.TAG[tostring(e.key or e.kind)] or ns.NOTE.TAG[tostring(e.kind)]
+  local s = tag and BisMitternacht() or (why == "x" and ns.NOTE.X_S or ns.NOTE.RUHE_S)
+  H[NoteK(e)] = now + s
+  -- aufraeumen: abgelaufene raus, hoechstens 100 Eintraege
+  local n = 0
+  for k, u in pairs(H) do if u <= now then H[k] = nil else n = n + 1 end end
+  if n > 100 then for k in pairs(H) do H[k] = nil; n = n - 1; if n <= 80 then break end end end
+  if ns.TestLog then ns.TestLog("HINWEIS", ("ausgeblendet %s fuer %d Min (%s): %s"):format(why, math.floor(s / 60), tag and "1 mal am Tag" or "Ruhe", tostring(e.text))) end
+end
 local hintGone = {}
 local function HintKey(h) return tostring(h.kind) .. ":" .. tostring(h.key or h.text) end
 
@@ -59,7 +103,12 @@ function ns.NoticeList()
   -- Hinweise: Gruppe, Ruhestein, Taschen, Reparieren, Lehrer, Questlog, Buecher, Dungeon, Flugpunkt, Gasthaus
   local function AddHints()
     local now = GetTime()
-    for _, h in ipairs((ns.HintListShown and ns.HintListShown()) or (ns.HintList and ns.HintList()) or {}) do
+    -- 1.5.00041b (A355 2, Sim: Notice.lua:338 lange Aufrufe): die Hinweis Liste (Lehrer, Haendler, Taschen ...) jede Sekunde neu
+    -- war der teure Teil. Jetzt hoechstens alle HINT_CACHE_S neu, nach Klick oder x sofort
+    if not ns.noteHintT or now - ns.noteHintT > (ns.NOTE.HINT_CACHE_S or 5) then
+      ns.noteHintT, ns.noteHintL = now, (ns.HintListShown and ns.HintListShown()) or (ns.HintList and ns.HintList()) or {}
+    end
+    for _, h in ipairs(ns.noteHintL or {}) do
       local hk = HintKey(h)
       if hintGone[hk] and now >= hintGone[hk] then hintGone[hk] = nil end
       if not hintGone[hk] then
@@ -72,11 +121,13 @@ function ns.NoticeList()
       end
       -- Haendler und Lehrer kommen als Schritt in die Route (wie im Menue), sonst zeigt nur der Pfeil hin
       n.onGo = function()
+        ns.noteHintT = nil
         if svc and db.optMode and ns.OptInsertService then ns.OptInsertService(h.kind == "trainer" and "trainer" or "vendor")
         elseif ns.HintClick then ns.HintClick(h) end
         Redraw()
       end
       n.onX = function()
+        ns.noteHintT = nil
         hintGone[hk] = GetTime() + HINT_GONE_S
         if ns.HintDismiss then ns.HintDismiss(h) end
       end
@@ -200,6 +251,7 @@ local function Card0(i)
     if not n then return end
     gone[n.key or (tostring(n.kind) .. ":" .. tostring(n.text))] = true
     if n.onX then n.onX() end
+    ns.NoteHide(n, "x")   -- 1.5.00114 (A536): auch ueber Reload
     self.card:Hide()
     if ns.TestLog then ns.TestLog("HINWEIS", "x geklickt: " .. tostring(n.text)) end
     Redraw()
@@ -261,10 +313,16 @@ local function Update()
     local now, keep = GetTime(), {}
     for _, e in ipairs(list) do
       local k = tostring(e.kind) .. ":" .. tostring(e.key or e.text)
+      if not NoteHidden(e) then   -- 1.5.00114 (A536): gemerkte Ruhe pro Charakter
       if not lastSeen[k] or now - lastSeen[k] > ns.NOTE.BACK_S then seenAt[k] = now; logged[k] = nil end
       lastSeen[k] = now
       if now - seenAt[k] <= ns.NOTE.MAX_S then keep[#keep + 1] = e
-      elseif not logged[k] and ns.TestLog then logged[k] = true; ns.TestLog("HINWEIS", ("nach %d Min ausgeblendet: %s"):format(ns.NOTE.MAX_S / 60, tostring(e.text))) end
+      elseif not logged[k] then
+        logged[k] = true
+        if ns.TestLog then ns.TestLog("HINWEIS", ("nach %d Min ausgeblendet: %s"):format(ns.NOTE.MAX_S / 60, tostring(e.text))) end
+        ns.NoteHide(e, "zeit")
+      end
+      end
     end
     list = keep
   end
@@ -272,6 +330,23 @@ local function Update()
   local max = small and 2 or 4
   -- oben genug Platz? sonst unter das Mini Fenster (und unter das Menue)
   local top = hud and hud:GetTop()
+  -- 1.5.00030 (Review N.4, B8): nur neu aufbauen, wenn sich Inhalt oder Lage aendert. Vorher jede Sekunde alle Karten neu
+  -- (Text, Hoehe messen, Anker), auch ohne Aenderung
+  do
+    local parts = { small and "s" or "n", tostring(math.floor((top or 0) + 0.5)), (hud and hud.ext and hud.ext:IsShown()) and "e" or "-",
+      tostring(ns.TestBarAnchor and ns.TestBarAnchor() and 1 or 0) }
+    for i = 1, math.min(#list, max) do
+      local e = list[i]
+      parts[#parts + 1] = tostring(e.kind) .. "\1" .. tostring(e.text) .. "\1" .. tostring(e.go)
+    end
+    local sig = table.concat(parts, "\2")
+    if frame.sig == sig then
+      for i = 1, math.min(#list, max) do if frame.cards[i] then frame.cards[i].n = list[i] end end
+      frame:SetShown(#list > 0)
+      return
+    end
+    frame.sig = sig
+  end
   local sh = UIParent:GetTop() or 768
   local below = false
   local n = math.min(#list, max)

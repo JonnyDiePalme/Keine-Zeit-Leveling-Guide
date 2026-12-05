@@ -1,7 +1,33 @@
-Keine Zeit Leveling Guide 1.5 (WoW Forever)
+Keine Zeit Leveling Guide 1.6 (WoW Forever)
 Autor: jonnydiepalme. Lizenz: GNU General Public License Version 3 oder später (GPLv3), Volltext in LICENSE.txt.
 Copyright (C) 2026 jonnydiepalme. Dieses Programm ist freie Software: du kannst es unter den Bedingungen der GPLv3
 weitergeben und verändern. Es wird OHNE JEDE GEWÄHRLEISTUNG bereitgestellt, Einzelheiten in LICENSE.txt.
+
+Neu in Version 1.6
+- Feste Startrouten für mehrere Klassen und Startgebiete, abschaltbar
+- Quests, die über ein Item starten, kommen mit in die Route
+- Zonen Wechsel nur noch über echte Übergänge
+- Flugpunkte gleich nach dem Login bekannt, Flugzeiten aus den Spieldaten
+- Reise Balken kürzer, Abfahrten nur aus deiner Zone und Hauptstadt
+- Questlog voll: Fenster mit den Quests, die sich nicht lohnen
+- Warnung vor starken Gegnern auch beim Item Drop
+- Quests direkt am Weg werden gleich mitgenommen
+- Dungeon Seite mit allen Quests und Stand der Questreihe
+- Startgebiet wird erst fertig gemacht, Route steht schneller nach dem Login
+- Beruf Tipp, Thorium Arten für Bergbau, Hinweis Ruhebonus
+
+New in version 1.6
+- Fixed start routes for several classes and starting zones, can be turned off
+- Quests that start from an item are now part of the route
+- Zone changes only over real crossings
+- Flight points known right after login, flight times from game data
+- Shorter travel bar, departures only from your zone and capital
+- Quest log full: window with the quests that are not worth it
+- Warning about strong enemies also for item drops
+- Quests right on the way are picked up at once
+- Dungeon page with all quests and chain progress
+- Starting zone is finished first, route is ready sooner after login
+- Profession tip, thorium types for mining, rested bonus hint
 
 Neu in Version 1.5
 - Navi findet mehr Wege über Zonen Grenzen, weniger Luftlinie

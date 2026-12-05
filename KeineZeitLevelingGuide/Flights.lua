@@ -36,7 +36,25 @@ end
 
 -- Flugzeit in der Luft von Flugmeister a nach b (NPC Nummern), nil wenn nichts bekannt.
 -- Zweiter Wert: woher ("eigen", "geteilt")
+-- 1.5.00004 (M58): ns.FlightTime gibt fuer dich mit Vielflieger die Zeit mal gelerntem Faktor, ns.FlightTimeNorm die normale
+local FlightTimeNorm
+-- 1.5.00126 (A554 2 und A558 nachgezogen, S Log 04.12. 23:40 und 01:05: Flug ohne Restzeit im Balken, Flugkarte Tooltip
+-- "unbekannt"): ist nichts gemessen, geteilt oder gelernt, gilt die Zeit aus den Spieldaten (FlugS: Tabelle von S plus 2 s,
+-- ueber deine Flugpunkte, mit Faktor und Vielflieger wie ns.TaxiTime). Quelle "daten". Schalter ns.FLUGZEIT_DATEN
+ns.FLUGZEIT_DATEN = true
 function ns.FlightTime(a, b)
+  local t, src = FlightTimeNorm(a, b)
+  if type(t) == "number" and ns.Vielflieger and ns.Vielflieger() and ns.VfFactor then
+    local f = ns.VfFactor()
+    if f then return t * f, src end
+  end
+  if t == nil and ns.FLUGZEIT_DATEN and ns.TaxiTime and a and b then
+    local ok, d = pcall(ns.TaxiTime, a, b)
+    if ok and type(d) == "number" and d > 0 then return d, "daten" end
+  end
+  return t, src
+end
+FlightTimeNorm = function(a, b)
   local db = ns.db
   if not (db and a and b) then return nil end
   for _, k in ipairs({ Key(a, b), Key(b, a) }) do
@@ -62,6 +80,7 @@ function ns.FlightTime(a, b)
   if one then return one, "geteilt" end
   return nil
 end
+ns.FlightTimeNorm = FlightTimeNorm
 
 ------------------------------------------------------------
 -- 19.21 (Sascha): Flugnetz aus den Spieldaten (Werkzeug Stand 47 bis 49, ns.TAXI aus Karte\<Client>\Flug.lua).
@@ -137,7 +156,7 @@ end
 
 -- Flugzeit nach den Spieldaten von Flugmeister a nach b (NPC Nummern). nil: keine Daten zu diesen Flugmeistern,
 -- false: beide bekannt, aber keine Strecke ueber deine Flugpunkte (dann gibt es diesen Flug nicht)
-function ns.TaxiTime(a, b)
+local function TaxiTimeRaw(a, b)
   local d = TaxiTable()
   if not d then return nil end
   local ia, ib = TaxiIdOf(a), TaxiIdOf(b)
@@ -146,6 +165,45 @@ function ns.TaxiTime(a, b)
   local t = d[ia][ib]
   if t then return t end
   return false
+end
+-- 1.5.00001 (K 22:48, Co BER 20:00, Idee aus OneForAll, eigener Code): gelernter Faktor gemessen durch Spieldaten Zeit.
+-- Jeder gemessene Flug (ohne Vielflieger) zieht den Faktor gleitend nach (ALT alter Anteil), nur Verhaeltnisse zwischen
+-- MIN und MAX zaehlen. Ab MIN_N Fluegen gilt er fuer alle Strecken, die du noch nicht selbst gemessen hast
+ns.FLUG_FAKTOR = { ON = true, MIN_N = 3, ALT = 0.8, MIN = 0.6, MAX = 1.6 }
+local function TaxiFactor()
+  local F, ff = ns.FLUG_FAKTOR, ns.db and ns.db.flightFactor
+  if not (F.ON and type(ff) == "table" and (ff.n or 0) >= F.MIN_N and type(ff.f) == "number") then return 1 end
+  return ff.f
+end
+function ns.TaxiTimeNorm(a, b)
+  local t = TaxiTimeRaw(a, b)
+  if type(t) == "number" then return t * TaxiFactor() end
+  return t
+end
+-- 1.5.00004 (M58): mit Vielflieger und gelerntem Faktor kuerzer
+function ns.TaxiTime(a, b)
+  local t = ns.TaxiTimeNorm(a, b)
+  if type(t) == "number" and ns.Vielflieger and ns.Vielflieger() and ns.VfFactor then
+    local f = ns.VfFactor()
+    if f then return t * f end
+  end
+  return t
+end
+function ns.TaxiFactorLearn(a, b, sec)
+  local F, db = ns.FLUG_FAKTOR, ns.db
+  if not (F.ON and db and type(sec) == "number") then return end
+  local raw = TaxiTimeRaw(a, b)
+  if type(raw) ~= "number" or raw <= 0 then return end
+  local k = sec / raw
+  if k < F.MIN or k > F.MAX then
+    if ns.TestLog then ns.TestLog("FLUG", ("Faktor: %.0f s gegen Spieldaten %.0f s (%.2f) passt nicht, nicht gelernt"):format(sec, raw, k)) end
+    return
+  end
+  local ff = type(db.flightFactor) == "table" and db.flightFactor or { f = k, n = 0 }
+  ff.f = (ff.n or 0) > 0 and (ff.f * F.ALT + k * (1 - F.ALT)) or k
+  ff.n = (ff.n or 0) + 1
+  db.flightFactor = ff
+  if ns.TestLog then ns.TestLog("FLUG", ("Faktor: %.0f s gegen Spieldaten %.0f s (%.2f), gelernt %.3f aus %d%s"):format(sec, raw, k, ff.f, ff.n, ff.n >= F.MIN_N and "" or ", gilt noch nicht")) end
 end
 function ns.TaxiReset() taxiT = nil; taxiByNpc = nil end
 
@@ -178,15 +236,55 @@ function ns.Vielflieger()
   return has
 end
 
+-- 1.5.00004 (M58, S Ja 13:39 und Leitfaden 1.6): Vielflieger umrechnen. Jeder Flug mit Talent lernt den Faktor
+-- gemessen durch normale Zeit (eigene oder geteilte Messung, sonst Spieldaten mal FLUG_FAKTOR), gleitend wie FLUG_FAKTOR.
+-- Ab MIN_N Fluegen wird die Messung auf normale Zeit umgerechnet (merken, teilen) und deine Planung nimmt normal mal Faktor
+ns.VIELFLIEGER = { ON = true, MIN_N = 3, ALT = 0.8, MIN = 0.5, MAX = 0.95 }
+local function VfFactor()
+  local V, vf = ns.VIELFLIEGER, ns.db and ns.db.vfFactor
+  if not (V.ON and type(vf) == "table" and (vf.n or 0) >= V.MIN_N and type(vf.f) == "number") then return nil end
+  return vf.f
+end
+ns.VfFactor = VfFactor
+local function VfLearn(a, b, sec)
+  local V, db = ns.VIELFLIEGER, ns.db
+  if not (V.ON and db and type(sec) == "number") then return nil end
+  local norm = ns.FlightTimeNorm and ns.FlightTimeNorm(a, b)
+  if type(norm) ~= "number" or norm <= 0 then
+    local raw = ns.TaxiTimeNorm and ns.TaxiTimeNorm(a, b)
+    norm = type(raw) == "number" and raw or nil
+  end
+  if not norm then return nil end
+  local k = sec / norm
+  if k < V.MIN or k > V.MAX then
+    if ns.TestLog then ns.TestLog("FLUG", ("Vielflieger Faktor: %.0f s gegen normal %.0f s (%.2f) passt nicht, nicht gelernt"):format(sec, norm, k)) end
+    return nil
+  end
+  local vf = type(db.vfFactor) == "table" and db.vfFactor or { f = k, n = 0 }
+  vf.f = (vf.n or 0) > 0 and (vf.f * V.ALT + k * (1 - V.ALT)) or k
+  vf.n = (vf.n or 0) + 1
+  db.vfFactor = vf
+  if ns.TestLog then ns.TestLog("FLUG", ("Vielflieger Faktor: %.0f s gegen normal %.0f s (%.2f), gelernt %.3f aus %d%s"):format(sec, norm, k, vf.f, vf.n, vf.n >= V.MIN_N and "" or ", gilt noch nicht")) end
+  return vf
+end
+
 local function Record(a, b, sec)
   local db = ns.db
   if not (db and a and b and a ~= b) then return end
   if ns.Vielflieger() then
-    local norm = ns.FlightTime and ns.FlightTime(a, b)
+    local norm = ns.FlightTimeNorm and ns.FlightTimeNorm(a, b)
     local fa, fb = ns.FlightMasterById(a), ns.FlightMasterById(b)
-    if ns.TestLog then ns.TestLog("FLUG", ("%s nach %s: %.0f s gemessen, vielflieger=1, nicht gemerkt und nicht geteilt (bekannt %s s)")
-      :format(fa and fa.name or tostring(a), fb and fb.name or tostring(b), sec or -1, norm and ("%.0f"):format(norm) or "-")) end
-    return
+    pcall(VfLearn, a, b, sec)
+    local f = VfFactor()
+    if not f then
+      if ns.TestLog then ns.TestLog("FLUG", ("%s nach %s: %.0f s gemessen, vielflieger=1, Faktor noch nicht gelernt, nicht gemerkt und nicht geteilt (bekannt %s s)")
+        :format(fa and fa.name or tostring(a), fb and fb.name or tostring(b), sec or -1, norm and ("%.0f"):format(norm) or "-")) end
+      return
+    end
+    -- umgerechnet auf normale Zeit, dann weiter wie ein normaler Flug (merken, teilen)
+    if ns.TestLog then ns.TestLog("FLUG", ("%s nach %s: %.0f s mit Vielflieger, umgerechnet %.0f s (Faktor %.3f)")
+      :format(fa and fa.name or tostring(a), fb and fb.name or tostring(b), sec or -1, sec / f, f)) end
+    sec = sec / f
   end
   if not Plausible(a, b, sec) then
     if ns.TestLog then ns.TestLog("FLUG", ("Flug %s nach %s, %.0f s: passt nicht zur Strecke, nicht gemerkt"):format(tostring(a), tostring(b), sec or -1)) end
@@ -201,6 +299,7 @@ local function Record(a, b, sec)
   o.s, o.n, o.t = o.s + sec, o.n + 1, time()
   db.flightsOut = type(db.flightsOut) == "table" and db.flightsOut or {}
   db.flightsOut[k] = math.floor(o.s / o.n + 0.5)
+  pcall(ns.TaxiFactorLearn, a, b, sec)
   if ns.TravelResetCache then ns.TravelResetCache() end
   local fa, fb = ns.FlightMasterById(a), ns.FlightMasterById(b)
   if ns.TestLog then ns.TestLog("FLUG", ("%s nach %s: %.0f s gemessen (Schnitt %.0f s aus %d)"):format(fa and fa.name or a, fb and fb.name or b, sec, o.s / o.n, o.n)) end
@@ -416,7 +515,7 @@ local function SlotNodes()
   end
   return t
 end
-local function SrcLabel(src) return src == "eigen" and "" or (src == "geteilt" and TR" (geteilt)" or (src and TR" (gelernt)" or "")) end
+local function SrcLabel(src) return (src == "eigen" or src == "daten") and "" or (src == "geteilt" and TR" (geteilt)" or (src and TR" (gelernt)" or "")) end
 local tipLogged = {}
 function ns.FlightTipLines(slot)
   local out = {}

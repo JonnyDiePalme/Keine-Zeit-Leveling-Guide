@@ -870,7 +870,7 @@ function ns.ShoppingList()
   if not qdb then return {} end
   local out, seen = {}, {}
   local function NI(id, k) if not qdb.QueryNPCSingle then return end local ok, v = pcall(qdb.QueryNPCSingle, id, k); if ok then return v end end
-  local function Add(item, name, need, quest)
+  local function Add(item, name, need, quest, qid, step)
     if not item or seen[item .. quest] then return end
     seen[item .. quest] = true
     local drops = QI(qdb, item, "npcDrops")
@@ -883,7 +883,8 @@ function ns.ShoppingList()
     if type(vend) == "table" and vend[1] then
       where = TR"beim Händler " .. (NI(vend[1], "name") or "?")
     end
-    table.insert(out, { item = item, name = name or ns.Api.GetItemInfo(item) or (TR"Item " .. item), need = need, have = have, quest = quest, where = where })
+    table.insert(out, { item = item, name = name or ns.Api.GetItemInfo(item) or (TR"Item " .. item), need = need, have = have, quest = quest, where = where,
+      qid = qid, step = step, ah = not (type(vend) == "table" and vend[1]) })
   end
   -- Quests im Log
   for qid, p in pairs(ns.logProgress or {}) do
@@ -897,7 +898,7 @@ function ns.ShoppingList()
           if b then need = tonumber(b) end
         end
       end
-      Add(c[1], nm, need, p.title or (TR"Quest " .. qid))
+      Add(c[1], nm, need, p.title or (TR"Quest " .. qid), qid, 0)
     end
   end
   -- Quests, die die Route noch annehmen will
@@ -907,7 +908,7 @@ function ns.ShoppingList()
       for _, a in ipairs(opt.steps[k].acts) do
         -- buy ist bei Quests eine Liste, beim Haendler Halt nur ein Text ("Essen, Wasser")
         if type(a.buy) == "table" then
-          for _, b in ipairs(a.buy) do if type(b) == "table" then Add(b.item, b.name, nil, a.quest or "?") end end
+          for _, b in ipairs(a.buy) do if type(b) == "table" then Add(b.item, b.name, nil, a.quest or "?", a.qid, k - (opt.idx or 1)) end end
         end
       end
     end
@@ -936,16 +937,85 @@ local cf = CreateFrame("Frame")
 ns.RegEv(cf, "ZONE_CHANGED_NEW_AREA")
 ns.RegEv(cf, "ZONE_CHANGED")
 cf:SetScript("OnEvent", function()
-  if not ns.db or ns.db.shopHint == false then return end
+  if not ns.db or ns.db.shopHint ~= true or ns.db.paused then return end   -- 1.5.00030 (A221 a): nicht in der Pause
   C_Timer.After(2, function()
     if ns.InInstance and ns.InInstance() then return end
     local map = ns.PlayerMap and ns.PlayerMap()
     if map and CITIES[map] then
       local now = GetTime and GetTime() or 0
-      if lastCity ~= map and now - (cityAt[map] or -9999) > 1800 then cityAt[map] = now; ns.PrintShopping(true) end
+      -- 1.5.00024 (A164, S 18:22): keine Chat Zeilen mehr beim Betreten der Stadt (Hinweis Fenster am Auktionshaus, unten)
+      if ns.SHOP_CHAT == true and lastCity ~= map and now - (cityAt[map] or -9999) > 1800 then cityAt[map] = now; ns.PrintShopping(true) end
       lastCity = map
     else
       lastCity = nil
     end
   end)
+end)
+
+------------------------------------------------------------
+-- 1.5.00024 (A164, S 18:22): Material fuer Quests als Hinweis Fenster statt Chat. Kommt, wenn du nah an einem Auktionshaus
+-- bist (bis SHOP.NAH_YD) und die Quest im Log ist oder ihr Schritt in der Route bald kommt (bis SHOP.NAH_STEPS Schritte).
+-- Nur Sachen, die kein Haendler hat (Haendler Sachen plant die Route selbst ein). Knopf Auslassen nimmt die Quest raus
+-- (wie Quest auslassen, Route ohne sie). Je Item und Quest einmal pro Sitzung. Aus mit db.shopHint = false
+------------------------------------------------------------
+local SHOP = { TICK_S = 8, NAH_YD = 100, NAH_STEPS = 10 }
+ns.SHOP_HINWEIS = SHOP
+local shopShown = {}
+local shopPop
+local function ShopPopup(e)
+  local T = ns.T
+  local cnt = e.need and math.max(0, e.need - (e.have or 0)) or nil
+  local txt = (TR"%s%s für %s: hier im Auktionshaus kaufen oder herstellen lassen. Willst du die Quest nicht machen, lass sie aus."):format(
+    e.name or "?", cnt and cnt > 0 and (" x" .. cnt) or "", e.quest or "?")
+  if not (T and T.Popup and T.Button) then ns.Print(txt); return end
+  if not shopPop then
+    shopPop = T.Popup("ForeverWegweiserMaterial", 380, TR"Material für eine Quest")
+    shopPop.ok = T.Button(shopPop, TR"Alles klar", 110, 22, true)
+    shopPop.ok:SetPoint("BOTTOMRIGHT", -14, 12)
+    shopPop.ok:SetScript("OnClick", function() shopPop:Hide() end)
+    shopPop.skip = T.Button(shopPop, TR"Auslassen", 110, 22)
+    shopPop.skip:SetPoint("RIGHT", shopPop.ok, "LEFT", -8, 0)
+  end
+  shopPop.body:SetText(txt)
+  shopPop.skip:SetShown(e.qid ~= nil and ns.OptDropQuest ~= nil)
+  shopPop.skip:SetScript("OnClick", function()
+    shopPop:Hide()
+    local ok, n = pcall(ns.OptDropQuest, e.qid, "material")
+    -- 1.5.00027 (A189 1, S Bild: "Kühlaufsätze setzen sich durch ausgelassen"): Quest Name in Anfuehrung, sonst liest es sich kaputt
+    ns.Print((TR"Quest \"%s\" ausgelassen, die Route geht ohne sie weiter."):format(e.quest or "?"))
+    if ns.TestLog then ns.TestLog("PLAN", ("Material Hinweis: Quest %s ausgelassen (%s)"):format(tostring(e.qid), tostring(ok and n or n))) end
+  end)
+  shopPop:SetHeight(math.max(120, (shopPop.body.GetStringHeight and shopPop.body:GetStringHeight() or 60) + 90))
+  shopPop:Show()
+end
+local function ShopCheck()
+  -- 1.5.00027 (A189 1, S 04:24: "auf 60 nervt mich das"): Kauf Hinweis Standard aus, an in den Einstellungen (db.shopHint = true)
+  if not ns.db or ns.db.shopHint ~= true or not ns.NearestSvc or not ns.WorldDistXY then return end
+  if InCombatLockdown and InCombatLockdown() then return end
+  if ns.InInstance and ns.InInstance() then return end
+  if shopPop and shopPop:IsShown() then return end
+  -- 1.5.00030 (S Meldung 21.11. 19:57, A221 a): nicht im Pause Modus
+  if ns.db.paused then return end
+  local map = ns.PlayerMap and ns.PlayerMap()
+  local pos = map and C_Map and C_Map.GetPlayerMapPosition and C_Map.GetPlayerMapPosition(map, "player")
+  if not pos then return end
+  local x, y = pos:GetXY()
+  local okA, ah = pcall(ns.NearestSvc, "auction", map, x, y, true)
+  if not (okA and type(ah) == "table" and ah.map) then return end
+  local d = ns.WorldDistXY(map, x, y, ah.map, ah.x, ah.y)
+  if not d or d > SHOP.NAH_YD then return end
+  for _, e in ipairs(ns.ShoppingList()) do
+    local key = tostring(e.item) .. ":" .. tostring(e.qid or e.quest)
+    if e.ah and not shopShown[key] and (e.step or 99) <= SHOP.NAH_STEPS then
+      shopShown[key] = true
+      ShopPopup(e)
+      if ns.TestLog then ns.TestLog("PLAN", ("Material Hinweis am Auktionshaus: %s fuer %s"):format(tostring(e.name), tostring(e.quest))) end
+      return
+    end
+  end
+end
+local sf = CreateFrame("Frame")
+ns.RegEv(sf, "PLAYER_LOGIN")
+sf:SetScript("OnEvent", function()
+  if C_Timer and C_Timer.NewTicker then C_Timer.NewTicker(SHOP.TICK_S, function() pcall(ShopCheck) end) end
 end)

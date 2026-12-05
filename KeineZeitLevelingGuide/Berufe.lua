@@ -82,8 +82,38 @@ local ORES = {
   { 2775, TR"Silbererz", { [204] = 75, [209] = 75 } }, { 4278, TR"Blutsteinerz", { [218] = 75 } }, { 2772, TR"Eisenerz", { [203] = 125 } },
   { 5833, TR"Induriumerz", { [220] = 150 } }, { 2776, TR"Golderz", { [205] = 155, [210] = 155 } },
   { 3858, TR"Mithrilerz", { [206] = 175, [207] = 175 } }, { 7911, TR"Echtsilbererz", { [208] = 230, [211] = 230 } },
-  { 11370, TR"Dunkeleisenerz", { [217] = 230 } }, { 10620, TR"Thoriumerz", { [214] = 245, [213] = 245, [215] = 275, [212] = 275 } },
+  { 11370, TR"Dunkeleisenerz", { [217] = 230 } },
+  -- 1.5.00027 (A189 2, S 04:24): Thorium mit Arten zum gezielten Farmen. GatherMate2 Knoten: 214 Kleines Thoriumvorkommen,
+  -- 213 Schlammbedecktes Thoriumvorkommen, 215 Reiches Thoriumvorkommen, 212 Schlammbedecktes reiches Thoriumvorkommen
+  -- (216 Hakkari Thorium nur in Zul'Gurub, Raid). Andere Erze haben in Classic keine Reich Art, nur Schlamm Varianten
+  { 10620, TR"Thoriumerz", { [214] = 245, [213] = 245, [215] = 275, [212] = 275 } },
 }
+-- 1.5.00031 (A252, S 16:41): Erze mit mehreren Vorkommen bekommen je Vorkommen eine eigene Art (im Berufe Reiter aufklappen,
+-- jede einzeln an oder aus). Name aus GatherMate2 in der Sprache vom Client, sonst dieser
+local NODE_NAME = { [204] = TR"Silberader", [209] = TR"Schlammbedeckte Silberader", [205] = TR"Goldader",
+  [210] = TR"Schlammbedeckte Goldader", [206] = TR"Mithrilablagerung", [207] = TR"Schlammbedeckte Mithrilablagerung",
+  [208] = TR"Echtsilberablagerung", [211] = TR"Schlammbedeckte Echtsilberablagerung", [214] = TR"Kleines Thoriumvorkommen",
+  [213] = TR"Schlammbedecktes Thoriumvorkommen", [215] = TR"Reiches Thoriumvorkommen", [212] = TR"Schlammbedecktes reiches Thoriumvorkommen" }
+local gmName
+function ns.ProfNodeName(n)
+  if gmName == nil then
+    gmName = false
+    local g = _G.GatherMate2
+    local t = type(g) == "table" and type(g.nodeIDs) == "table" and g.nodeIDs.Mining
+    if type(t) == "table" then gmName = {}; for nm, id in pairs(t) do if type(id) == "number" and type(nm) == "string" then gmName[id] = nm end end end
+  end
+  return (gmName and gmName[n]) or NODE_NAME[n] or (TR"Vorkommen " .. tostring(n))
+end
+for _, o in ipairs(ORES) do
+  local ks = {}
+  for n in pairs(o[3]) do ks[#ks + 1] = n end
+  if #ks > 1 then
+    table.sort(ks, function(a, b) if o[3][a] ~= o[3][b] then return o[3][a] < o[3][b] end return a > b end)
+    local v = {}
+    for _, n in ipairs(ks) do v[#v + 1] = { k = n, skill = o[3][n], nodes = { [n] = o[3][n] } } end
+    o[4] = v
+  end
+end
 -- Leder nach Mob Level (nur Wildtiere)
 local LEATHER = {
   { 2318, TR"Leichtes Leder", 1, 20 }, { 2319, TR"Mittleres Leder", 20, 30 }, { 4234, TR"Schweres Leder", 30, 40 },
@@ -150,7 +180,7 @@ for _, h in ipairs(HERBS) do Add("herb", { id = h[1], name = h[2], skill = h[3],
 for _, o in ipairs(ORES) do
   local mn = 999
   for _, s in pairs(o[3]) do mn = math.min(mn, s) end
-  Add("mine", { id = o[1], name = o[2], skill = mn, nodes = o[3] })
+  Add("mine", { id = o[1], name = o[2], skill = mn, nodes = o[3], var = o[4] })
 end
 local function SkinNeed(lv) if lv <= 10 then return 1 elseif lv <= 20 then return (lv - 10) * 10 end return lv * 5 end
 B.SkinNeed = SkinNeed
@@ -174,9 +204,42 @@ function ns.ProfItem(id) return BYID[id] end
 
 -- Name aus dem Spiel (Sprache vom Client), sonst der eingetragene
 local asked = {}
+-- 1.5.00027 (A189 2): gewaehlte Art eines Erzes (Haken Wert ist dann ein Text statt true)
+-- 1.5.00031 (A252): Haken Wert true = alle Arten, Tabelle { [Knoten] = true } = nur diese. Alter Text Wert (00027 klein, reich)
+-- wird einmal umgestellt
+local OLD_VAR = { klein = { 214, 213 }, reich = { 215, 212 } }
+local function SelVars(it)
+  local items = it and it.var and ns.db and ns.db.profSel and ns.db.profSel.items
+  local s = items and items[it.id]
+  if type(s) == "string" then
+    local t = {}
+    for _, n in ipairs(OLD_VAR[s] or {}) do t[n] = true end
+    s = next(t) and t or true
+    items[it.id] = s
+  end
+  if type(s) ~= "table" then return nil end
+  local l = {}
+  for _, v in ipairs(it.var) do if s[v.k] then l[#l + 1] = v end end
+  if #l == 0 or #l == #it.var then return nil end
+  return l
+end
+-- Knoten einer Sache, bei gewaehlten Arten nur deren Knoten
+local function NodesOf(it)
+  local vs = SelVars(it)
+  if not vs then return it.nodes end
+  local t = {}
+  for _, v in ipairs(vs) do for n, sk in pairs(v.nodes) do t[n] = sk end end
+  return t
+end
+B.NodesOf = NodesOf
 function ns.ProfItemName(it)
   if type(it) == "number" then it = BYID[it] or { id = it } end
+  local vs = SelVars(it)
   local n = ns.Api.GetItemInfo and ns.Api.GetItemInfo(it.id)
+  if n and vs then
+    if #vs == 1 then return n .. " (" .. TR"nur " .. ns.ProfNodeName(vs[1].k) .. ")" end
+    return n .. " (" .. (TR"%d von %d Vorkommen"):format(#vs, #it.var) .. ")"
+  end
   if n then return n end
   if not asked[it.id] then
     asked[it.id] = true
@@ -442,6 +505,12 @@ function ns.ProfToggleItem(id)
   local s = ns.ProfSel()
   local it = BYID[id]
   if not it then return end
+  -- 1.5.00031 (A252): Erz mit Arten: Haupt Haken alle an oder aus, nur ein Teil an: Klick macht alle an
+  if s.items[id] and it.var then
+    SelVars(it)
+    if s.items[id] == true then s.items[id] = nil else s.items[id] = true end
+    return true
+  end
   if s.items[id] then s.items[id] = nil; return true end
   local ok, miss, none = ns.ProfCan(it)
   if not ok then
@@ -449,6 +518,45 @@ function ns.ProfToggleItem(id)
     return false, (TR"Dir fehlen noch %d Skillpunkte."):format(miss)
   end
   s.items[id] = true
+  return true
+end
+
+-- 1.5.00031 (A252): eine Art (Vorkommen) eines Erzes an oder aus
+function ns.ProfVarOn(id, k)
+  local it = BYID[id]
+  local cur = ns.ProfSel().items[id]
+  if not (it and it.var and cur) then return false end
+  SelVars(it); cur = ns.ProfSel().items[id]
+  if cur == true then return true end
+  return type(cur) == "table" and cur[k] == true
+end
+function ns.ProfVarPart(id)
+  local it = BYID[id]
+  return (it and SelVars(it)) and true or false
+end
+function ns.ProfToggleVar(id, k)
+  local s = ns.ProfSel()
+  local it = BYID[id]
+  if not (it and it.var) then return end
+  local v
+  for _, x in ipairs(it.var) do if x.k == k then v = x end end
+  if not v then return end
+  SelVars(it)
+  local cur, set = s.items[id], {}
+  if cur == true then for _, x in ipairs(it.var) do set[x.k] = true end
+  elseif type(cur) == "table" then for kk in pairs(cur) do set[kk] = true end end
+  if set[k] then set[k] = nil
+  else
+    local ok, miss, none = ns.ProfCan({ prof = it.prof, skill = v.skill })
+    if not ok then
+      if none then return false, (TR"Du hast %s noch nicht gelernt."):format(PROF[it.prof].name) end
+      return false, (TR"Dir fehlen noch %d Skillpunkte."):format(miss)
+    end
+    set[k] = true
+  end
+  local n = 0
+  for _ in pairs(set) do n = n + 1 end
+  if n == 0 then s.items[id] = nil elseif n == #it.var then s.items[id] = true else s.items[id] = set end
   return true
 end
 
@@ -515,6 +623,26 @@ local function ZoneCells(map)
     if it and not gm[it.prof] then
       for i = 1, #s - 2, 3 do
         Put(node, DecChar(s, i) / 90, DecChar(s, i + 1) / 90, DecChar(s, i + 2))
+      end
+    end
+  end
+  -- 1.5.00004 (addon_ideen.md, GatherMate Idee, eigener Code): geteilte Fundorte anderer Spieler (Art n, ab
+  -- ns.FUND_TEILEN.MIN Absendern), Mitte der Zelle, nur wo GatherMate fuer diese Art nichts hat
+  local FT = ns.FUND_TEILEN
+  local S = FT and FT.ON and ns.SharedTable and ns.SharedTable("n")
+  if S then
+    local base = map * FT.MAP_F
+    for key, m in pairs(S) do
+      if key >= base and key < base + FT.MAP_F and type(m) == "table" then
+        local cnt = {}
+        for _, e in pairs(m) do if type(e) == "table" and e.v then cnt[e.v] = (cnt[e.v] or 0) + 1 end end
+        for node, n in pairs(cnt) do
+          local it = NODE_ITEM[node]
+          if it and not gm[it.prof] and n >= FT.MIN then
+            local c = key - base
+            Put(node, (math.floor(c / 100) + 0.5) / 100, (c % 100 + 0.5) / 100, n)
+          end
+        end
       end
     end
   end
@@ -884,7 +1012,7 @@ local function NodeAreas(it)
   for map in pairs(NodeZones()) do
     local cells = ZoneCells(map)
     local n, nd, ne, learned = 0, 0, 0, false
-    for node in pairs(it.nodes) do
+    for node in pairs(NodesOf(it)) do
       for _, c in ipairs(cells[node] or {}) do
         n = n + c[3]
         if c.learned then learned = true end
@@ -932,6 +1060,32 @@ end
 -- (zb Forever eigene Zonen) wie bisher ueber die Skill Stufe. Die Skill Grenze je Gebiet bleibt FISH_ZONE
 local function FishData(id) return ns.FISH_AREAS and ns.FISH_AREAS[id] end
 ns.FishData = FishData
+-- 1.5.00027 (A188, S 04:19): Angel Gebiete auch aus GatherMate2 (Schwaerme) und selbst geangelten Zonen, nicht nur die
+-- eingebaute Liste. Stufe aus dem Zonen Level (ns.zones), wie die Tabelle oben: bis 10 -70, bis 20 -20, bis 30 55, bis 40 130,
+-- bis 50 205, sonst 330. Neue Zonen kommen einmal je Sitzung dazu, sobald GatherMate geladen ist
+local fishZonesDone = false
+local function EnsureFishZones()
+  if fishZonesDone then return end
+  local t = GMDB and GMDB("Fishing")
+  if not t then return end
+  fishZonesDone = true
+  local function Base(map)
+    local z = ns.zones and ns.zones[map]
+    local lo = z and z.min
+    if not lo then return nil end
+    if lo <= 10 then return -70 elseif lo <= 20 then return -20 elseif lo <= 30 then return 55
+    elseif lo <= 40 then return 130 elseif lo <= 50 then return 205 end
+    return 330
+  end
+  local add = {}
+  for map in pairs(t) do if type(map) == "number" and not FISH_ZONE[map] then add[map] = true end end
+  local db = DB()
+  for map in pairs(db and db.prof and db.prof.fishZone or {}) do if type(map) == "number" and not FISH_ZONE[map] then add[map] = true end end
+  local n = 0
+  for map in pairs(add) do local b = Base(map); if b then FISH_ZONE[map] = b; n = n + 1 end end
+  if ns.TestLog and n > 0 then ns.TestLog("BERUFE", ("Angel Gebiete aus GatherMate und eigenen Fundorten dazu: %d"):format(n)) end
+end
+B.EnsureFishZones = EnsureFishZones
 local function FishFits(it, map, base)
   local d = FishData(it.id)
   if d and next(d) then return (d[map] or 0) > 0, d[map] end
@@ -940,6 +1094,7 @@ local function FishFits(it, map, base)
 end
 local function FishMaps(it)
   local maps = {}
+  EnsureFishZones()
   for map in pairs(FISH_ZONE) do maps[map] = true end
   for map in pairs(FishData(it.id) or {}) do maps[map] = true end
   return maps
@@ -1335,6 +1490,37 @@ local function LearnLoot()
   end
 end
 
+-- 1.5.00004 (addon_ideen.md, wie FlugLernen.lua): selbst gelernte Fundorte (Kraut, Ader) teilen, Art n. Schluessel
+-- Karte mal MAP_F plus Zelle (100 mal 100 je Karte), Wert Knoten Art. Ohne Namen, ohne Zeit, hoechstens MAX je Sendung
+ns.FUND_TEILEN = { ON = true, MAP_F = 10000, MIN = 2, MAX = 120 }
+do
+  local tf = CreateFrame("Frame")
+  ns.RegEv(tf, "PLAYER_LOGIN")
+  tf:SetScript("OnEvent", function()
+    local FT = ns.FUND_TEILEN
+    if not (FT.ON and ns.DataShareAddKind) then return end
+    ns.DataShareAddKind("n", function(key, v)
+      if not (key and key > FT.MAP_F and v and v > 0) then return false, "Werte" end
+      local map = math.floor(key / FT.MAP_F)
+      if ns.ZoneName and not ns.ZoneName(map) then return false, "Karte" end
+      if not NODE_ITEM[v] then return false, "Knoten" end
+      return true
+    end, function()
+      local db, out, n = DB(), {}, 0
+      for map, list in pairs(db and db.prof and db.prof.nodes or {}) do
+        for coord, node in pairs(list) do
+          if n >= FT.MAX then return out end
+          local x, y = Decode(coord)
+          local c = math.min(99, math.floor(x * 100)) * 100 + math.min(99, math.floor(y * 100))
+          local key = map * FT.MAP_F + c
+          if not out[key] then out[key] = node; n = n + 1 end
+        end
+      end
+      return out
+    end)
+  end)
+end
+
 local lf = CreateFrame("Frame")
 ns.RegEv(lf, "LOOT_OPENED")
 ns.RegEv(lf, "PLAYER_TARGET_CHANGED")
@@ -1393,8 +1579,53 @@ end
 -- 1.5a (E1, Pr 03:10: Durotar 1044 yd zurueck zur ersten Stelle): geschlossene Runde. Der Rueckweg zaehlt mit (2 opt war
 -- schon im Kreis), dazu Or opt (1 bis 3 Stellen an einen besseren Platz) und mehrere Startpunkte (ns.TOUR.STARTS).
 -- Danach beginnt die Runde bei der Stelle, die dir am naechsten ist
-ns.TOUR = { STARTS = 6, OROPT = 3 }
-local function TourOne(pts, cx, cy)
+ns.TOUR = { STARTS = 6, OROPT = 3, WEG = true, WEG_MS = 120, WEG_MAX_N = 60, NACHBARN = 8 }
+-- 1.5.00028 (A191 Teil 4, Hyjal): Abstand ueber das Gelaende (ns.GridDist, Weg um Berge und Schluchten) statt Luftlinie.
+-- 1.5.00029 (Review R 1.5): nie Weg und Luftlinie mischen. Gemessen werden nur die Nachbarn (je Stelle die NACHBARN naechsten
+-- nach Luftlinie, je Richtung), alle anderen Paare sind Luftlinie mal Faktor (Mittel aus Weg durch Luftlinie der gemessenen).
+-- Reicht die Zeit (WEG_MS) nicht fuer alle Nachbarn, gilt fuer die ganze Runde Luftlinie mal Faktor (gleiches Mass ueberall).
+-- ns.TOUR.WEG = false: wie vor 00028 nur Luftlinie
+local function MakeD(pts)
+  local n = #pts
+  local function Air(a, b) return math.sqrt((a.wx - b.wx) ^ 2 + (a.wy - b.wy) ^ 2) end
+  local T = ns.TOUR
+  if not (T.WEG ~= false and ns.GridDist and debugprofilestop and n >= 3 and n <= (T.WEG_MAX_N or 60)) then return Air end
+  local K = math.min(T.NACHBARN or 8, n - 1)
+  local weg, spent, sumW, sumA, voll = {}, 0, 0, 0, true
+  for i = 1, n do
+    local a = pts[i]
+    local near = {}
+    for j = 1, n do if j ~= i then near[#near + 1] = j end end
+    table.sort(near, function(x, y) return Air(a, pts[x]) < Air(a, pts[y]) end)
+    local wa = {}
+    weg[a] = wa
+    for k = 1, K do
+      local b = pts[near[k]]
+      local air = Air(a, b)
+      if a.map == b.map and a.x and b.x and air >= 30 then
+        if spent > (T.WEG_MS or 120) then voll = false; break end
+        local t0 = debugprofilestop()
+        local ok, g = pcall(ns.GridDist, a.map, a.x, a.y, b.x, b.y)
+        spent = spent + (debugprofilestop() - t0)
+        local v = (ok and g and g > air) and g or air
+        wa[b] = v
+        sumW, sumA = sumW + v, sumA + air
+      end
+    end
+    if not voll then break end
+  end
+  local fac = (sumA > 0) and math.max(1, sumW / sumA) or 1
+  if ns.TestLog then ns.TestLog("BERUFE", ("Runde Abstaende: %d Stellen, Gelaende Faktor %.2f, %s, %d ms"):format(n, fac, voll and "Nachbarn ueber das Gelaende" or "Zeit reichte nicht, ganze Runde Luftlinie mal Faktor", math.floor(spent))) end
+  if not voll then return function(a, b) return Air(a, b) * fac end end
+  return function(a, b)
+    local wa = weg[a]; local v = wa and wa[b]
+    if v then return v end
+    local wb = weg[b]; v = wb and wb[a]
+    if v then return v end
+    return Air(a, b) * fac
+  end
+end
+local function TourOne(pts, cx, cy, Dext)
   local left = {}
   for i, p in ipairs(pts) do left[i] = p end
   local out = {}
@@ -1408,7 +1639,7 @@ local function TourOne(pts, cx, cy)
     table.insert(out, p)
     cx, cy = p.wx, p.wy
   end
-  local function D(a, b) return math.sqrt((a.wx - b.wx) ^ 2 + (a.wy - b.wy) ^ 2) end
+  local D = Dext or MakeD(out)
   local n = #out
   local improved, guard = true, 0
   while improved and guard < 30 do
@@ -1497,9 +1728,11 @@ local function Tour(pts, sx, sy)
     if idx <= n and not seen[idx] then seen[idx] = true; starts[#starts + 1] = idx end
   end
   local best, bl
+  local D = MakeD(pts)   -- 1.5.00028: ein Abstands Speicher fuer alle Startpunkte, Laenge ueber das Gelaende vergleichen
   for _, si in ipairs(starts) do
-    local o = TourOne(pts, pts[si].wx, pts[si].wy)
-    local l = CycAir(o)
+    local o = TourOne(pts, pts[si].wx, pts[si].wy, D)
+    local l = 0
+    for i = 1, #o do l = l + D(o[i], o[i % #o + 1]) end
     if not bl or l < bl then best, bl = o, l end
   end
   -- im Kreis drehen: Beginn bei der Stelle, die dir am naechsten ist
@@ -1539,7 +1772,7 @@ local function ZonePoints(map, sel, opt, idx)
   for _, it in ipairs(sel.node) do
     -- 1.4zzx (Pr BER 01:25): Erz Runde gibt ihren Skill mit (opt.skillFor), sonst der echte Skill
     local skill = opt.ignoreSkill and 999 or (opt.skillFor and opt.skillFor[it.prof]) or (ns.ProfSkill(it.prof) or 0)
-    for node, need in pairs(it.nodes) do
+    for node, need in pairs(NodesOf(it)) do
       if skill >= need then
         for _, c in ipairs(cells[node] or {}) do
           local st = DangerAt(map, c[1], c[2])
@@ -1780,6 +2013,7 @@ local function FishSpot(sel, opt, lockerer)
   -- (mit Hinweis). Ohne passende Zone sagt die Route warum (ns.profWhy) statt nur "keine Farmroute"
   local low, minNeed = nil, nil
   ns.profWhy = nil
+  EnsureFishZones()
   for map, base in pairs(FISH_ZONE) do
     local picked = next(opt.zones) and opt.zones[map]
     local fits = false
@@ -2266,7 +2500,13 @@ end
 -- CHECK_S Sekunden: liegt einer der naechsten LOOK Halte um mehr als GAIN_YD naeher als der jetzige (Halt verpasst oder
 -- schon am uebernaechsten), geht es dort weiter. Die uebersprungenen Halte zaehlen als erledigt, in der naechsten Runde
 -- sind sie wieder dabei. Nicht bei Halten mit Wartezeit (Mobs, Angeln). Log FARM
-ns.PROF_SKIP = { CHECK_S = 3, LOOK = 3, GAIN_YD = 30 }
+ns.PROF_SKIP = { CHECK_S = 3, LOOK = 3, GAIN_YD = 30,
+  -- 1.5.00027 (A195 C1, S Ja 22.11. 13:16, Hyjal 19 Min ohne Erz): kommst du STALL_S lang nicht um STALL_YD naeher an den
+  -- jetzigen Halt (bester Abstand zaehlt) oder ist der Weg dorthin mehr als WEG_F mal die Luftlinie: Halt ueberspringen und die
+  -- Stelle BLOCK_S sperren (in der naechsten Runde gleich ueberspringen). Nicht im Kampf, Flug, Pause
+  STALL_S = 45, STALL_YD = 30, WEG_F = 3, WEG_MIN_YD = 150, BLOCK_S = 1800 }
+ns.profBlock = ns.profBlock or {}
+local function BlockKey(st) return st and st.map and st.x and ("%d:%d:%d"):format(st.map, math.floor(st.x * 1000 + 0.5), math.floor(st.y * 1000 + 0.5)) end
 do
   local function Dist(map, x, y, st)
     if not (map and st and st.map and st.x) then return nil end
@@ -2286,6 +2526,26 @@ do
     local map, x, y = PlayerPos()
     local dCur = Dist(map, x, y, st)
     if not dCur then return end
+    -- C1: Halt nicht erreichbar
+    local now = GetTime and GetTime() or 0
+    local PS, key = ns.PROF_SKIP, BlockKey(st)
+    local function Skip(why)
+      for _, a in ipairs(st.acts or {}) do a.skip = true end
+      if key then ns.profBlock[key] = now + PS.BLOCK_S end
+      ns.profStallW = nil
+      if ns.TestLog then ns.TestLog("BERUFE", ("Stelle uebersprungen (Halt %d, %d yd): %s"):format(i, math.floor(dCur), why)) end
+    end
+    if key and (ns.profBlock[key] or 0) > now then Skip("gesperrt, war vorher nicht erreichbar"); return end
+    local w = ns.profStallW
+    if not (w and w.i == i and w.st == st) then w = { i = i, st = st, best = dCur, t = now, weg = 0 }; ns.profStallW = w end
+    if (InCombatLockdown and InCombatLockdown()) or (UnitIsDeadOrGhost and UnitIsDeadOrGhost("player")) then w.t = now
+    elseif dCur < w.best - PS.STALL_YD then w.best, w.t = dCur, now
+    elseif now - w.t >= PS.STALL_S then Skip(("%d s nicht naeher gekommen (bester Abstand %d yd)"):format(math.floor(now - w.t), math.floor(w.best))); return end
+    if dCur > PS.WEG_MIN_YD and now - w.weg >= 15 and ns.GridDist and map == st.map then
+      w.weg = now
+      local g = ns.GridDist(map, x, y, st.x, st.y)
+      if g and g > PS.WEG_F * dCur then Skip(("Weg %d yd, Luftlinie %d yd (Berg oder Schlucht)"):format(math.floor(g), math.floor(dCur))); return end
+    end
     local best, bd
     for j = i + 1, math.min(#o.steps, i + ns.PROF_SKIP.LOOK) do
       if not Plain(o.steps[j]) then break end
@@ -2359,7 +2619,7 @@ function ns.ProfArrowBest(id)
   if it and it.nodes then
     local cells = ZoneCells(a.map)
     local bn
-    for node in pairs(it.nodes) do for _, c in ipairs(cells[node] or {}) do if not bn or c[3] > bn then bn, x, y = c[3], c[1], c[2] end end end
+    for node in pairs(NodesOf(it)) do for _, c in ipairs(cells[node] or {}) do if not bn or c[3] > bn then bn, x, y = c[3], c[1], c[2] end end end
   end
   local nm = ns.ProfItemName(it or id) .. ": " .. (ns.ZoneName and ns.ZoneName(a.map) or "?")
   if ns.ZielNavi then ns.ZielNavi(a.map, x, y, nm, "prof")

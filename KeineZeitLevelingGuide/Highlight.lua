@@ -315,16 +315,69 @@ local function StyleGiver(m, kind)
   m.label:SetTextColor(ring[1], ring[2], ring[3])
 end
 
+-- 1.5.00107 (A513/A514, S: im Spiel kommt immer wieder "Raidsymbole setzen wird unterdrueckt", Log 02.12. blockiert 4 mal
+-- SetRaidTarget, Orc Hexer, ohne Makro): Symbol nur noch, wenn es sicher erlaubt ist: allein, nicht im Kampf (auch der Spieler
+-- nicht), die Einheit darf ein Symbol tragen. Nach dem Setzen kurz nachsehen: hat das Spiel es nicht gesetzt (unterdrueckt),
+-- zaehlt das, nach 2 Mal setzen wir in dieser Sitzung keine Symbole mehr (die Meldung kommt dann hoechstens 2 Mal).
+-- Uebersprungen kommt als Zeile MARKE ins Test Log, je Grund hoechstens einmal pro Minute
+local raidAus, raidFehl, raidSkipAt = false, 0, {}
+local function RaidSkip(why)
+  local now = GetTime and GetTime() or 0
+  if now - (raidSkipAt[why] or -999) < 60 then return end
+  raidSkipAt[why] = now
+  if ns.TestLog then ns.TestLog("MARKE", "Ziel Symbol uebersprungen: " .. why) end
+end
+local function RaidOk(unit)
+  if ns.db and ns.db.raidIcons == false then return false end
+  if raidAus then RaidSkip("in dieser Sitzung aus, das Spiel hat es unterdrueckt"); return false end
+  if IsInGroup and IsInGroup() then return false end
+  if InCombatLockdown and InCombatLockdown() then RaidSkip("Kampf"); return false end
+  if UnitAffectingCombat then
+    local okC, c = pcall(UnitAffectingCombat, "player")
+    if okC and not (issecretvalue and issecretvalue(c)) and c then RaidSkip("Kampf"); return false end
+  end
+  if CanBeRaidTarget then
+    local okR, can = pcall(CanBeRaidTarget, unit)
+    if okR and not (issecretvalue and issecretvalue(can)) and not can then RaidSkip("Einheit darf kein Symbol tragen"); return false end
+  end
+  return true
+end
+local function RaidSet(unit, idx)
+  local okG, guid = pcall(UnitGUID, unit)
+  local ok, err = ns.Api.Prot("SetRaidTarget", SetRaidTarget, unit, idx)
+  if ok and okG and guid and not (issecretvalue and issecretvalue(guid)) and C_Timer and C_Timer.After then
+    C_Timer.After(0.5, function()
+      local okU, g2 = pcall(UnitGUID, unit)
+      if not okU or not g2 or (issecretvalue and issecretvalue(g2)) or g2 ~= guid then return end
+      local okI, cur = pcall(GetRaidTargetIndex, unit)
+      if not okI or (issecretvalue and issecretvalue(cur)) then return end
+      if (cur or 0) == (idx or 0) then raidFehl = 0; return end
+      raidFehl = raidFehl + 1
+      if raidFehl >= 2 and not raidAus then
+        raidAus = true
+        if ns.TestLog then ns.TestLog("MARKE", "Ziel Symbol: das Spiel setzt es nicht (2 Mal), in dieser Sitzung keine Raid Symbole mehr") end
+      end
+    end)
+  end
+  return ok, err
+end
+
 local raidMarked -- Name, dem wir ein Symbol gegeben haben
+-- 1.5.00023 (A162, S 18:04: Klick Ton Dauerschleife bei Questgeber ohne Quest): zwei NPCs mit gleichem Namen wurden beide
+-- als Geber erkannt, das Symbol sprang bei jedem Durchlauf hin und her und jedes SetRaidTarget macht einen Klick.
+-- Jetzt: mit bekannter NPC ID zaehlt nur die ID, und Symbol setzen hoechstens alle RAID_MARK_GAP Sekunden
+ns.RAID_MARK_GAP = 3
+local lastRaidSet = 0
 local function MarkGiver(unit, kind)
-  if ns.db and ns.db.raidIcons == false then return end
-  if IsInGroup and IsInGroup() then return end
-  if InCombatLockdown and InCombatLockdown() then return end
+  if not RaidOk(unit) then return end   -- 1.5.00107 (A513)
   local cur = GetRaidTargetIndex(unit)
   if issecretvalue and issecretvalue(cur) then return end
   local want = (kind == "both") and 1 or 4 -- Stern bei beidem, sonst gruenes Dreieck
   if cur ~= want then
-    local ok, err = ns.Api.Prot("SetRaidTarget", SetRaidTarget, unit, want)
+    local now = GetTime and GetTime() or 0
+    if now - lastRaidSet < (ns.RAID_MARK_GAP or 3) then return end
+    lastRaidSet = now
+    local ok, err = RaidSet(unit, want)
     if ok then diag.raid = diag.raid + 1 else diag.raidErr = tostring(err) end
   end
   raidMarked = ns.Plain(UnitName(unit))
@@ -335,7 +388,8 @@ local function UpdateGiverPlate(unit, giverName, kind, giverNpc)
   if not plate then return end
   local id, name = Ident(unit)
   local okP, pl = pcall(UnitIsPlayer, unit)
-  local isGiver = (giverNpc and id == giverNpc) or (giverName and name == giverName)
+  local isGiver
+  if giverNpc and id then isGiver = (id == giverNpc) else isGiver = (giverName and name == giverName) and true or false end
   -- 1.1 (P54, K 13:30: Treffer Geber 0 bei 10 Plaketten): was verglichen wurde, fuer die Zeile MARKE (je Sitzung wenig)
   if giverName and #diag.cmp < V_CMP_MAX and not (okP and ns.Plain(pl)) then
     local okG, g = pcall(UnitGUID, unit)
@@ -356,9 +410,11 @@ local function UpdateGiverPlate(unit, giverName, kind, giverNpc)
   elseif giverMarks[plate] then
     giverMarks[plate]:Hide()
     -- altes Symbol weg, wenn das nicht mehr das Ziel ist
-    if raidMarked and name == raidMarked and not (InCombatLockdown and InCombatLockdown()) then
+    if raidMarked and name == raidMarked and RaidOk(unit) then
       local cur = GetRaidTargetIndex(unit)
-      if not (issecretvalue and issecretvalue(cur)) and (cur == 1 or cur == 4) then ns.Api.Prot("SetRaidTarget", SetRaidTarget, unit, 0) end
+      if not (issecretvalue and issecretvalue(cur)) and (cur == 1 or cur == 4) then
+        RaidSet(unit, 0); lastRaidSet = GetTime and GetTime() or 0
+      end
       raidMarked = nil
     end
   end
@@ -378,7 +434,9 @@ local function UpdateAll()
   for _, u in ipairs({ "target", "mouseover" }) do
     if giverName and ns.Api.U(UnitExists, u) and not ns.Api.U(UnitIsPlayer, u) then
       local id, name = Ident(u)
-      if (giverNpc and id == giverNpc) or name == giverName then MarkGiver(u, kind) end
+      local hit
+      if giverNpc and id then hit = (id == giverNpc) else hit = (name == giverName) end
+      if hit then MarkGiver(u, kind) end
     end
   end
 end
@@ -445,12 +503,12 @@ end
 -- Totenkopf auf das Ziel, nur alleine
 local function MarkTarget()
   if not (ns.db and ns.db.markMobs ~= false) or ns.db.raidIcons == false then return end
-  if IsInGroup and IsInGroup() then return end
+  if not ns.Api.U(UnitExists, "target") or not RaidOk("target") then return end   -- 1.5.00107 (A513)
   if not ns.Api.U(UnitExists, "target") or not Info("target") then return end
   local cur = GetRaidTargetIndex("target")
   if issecretvalue and issecretvalue(cur) then return end
   if cur == nil then
-    local ok, err = ns.Api.Prot("SetRaidTarget", SetRaidTarget, "target", 8)
+    local ok, err = RaidSet("target", 8)
     if ok then diag.raid = diag.raid + 1 else diag.raidErr = tostring(err) end
   end
 end
@@ -625,12 +683,32 @@ end
 -- Keine geschuetzte Aktion. Ein Punkt, den du selbst gesetzt hast, bleibt wie er ist. Aus: Einstellungen (db.worldPin = false)
 ns.WP_EVERY_S = 1
 local wp = { key = nil }
+-- 1.5.00007 (A067 Punkt 4, S Test 18:47: C_Map.SetUserWaypoint gibt es auf Forever): vorher wurden alle vier Teile verlangt
+-- (dazu GetUserWaypoint, ClearUserWaypoint, UiMapPoint), fehlte einer, hiess es "keine Kartenpunkte". Jetzt reicht
+-- SetUserWaypoint, der Punkt wird notfalls selbst gebaut. Im Log steht einmal, welche Teile fehlen.
 local function WpApi()
-  return C_Map and C_Map.SetUserWaypoint and C_Map.GetUserWaypoint and C_Map.ClearUserWaypoint
-    and UiMapPoint and UiMapPoint.CreateFromCoordinates
+  return C_Map and C_Map.SetUserWaypoint
+end
+local function WpFehlt()
+  local f = {}
+  if not (C_Map and C_Map.SetUserWaypoint) then f[#f + 1] = "SetUserWaypoint" end
+  if not (C_Map and C_Map.GetUserWaypoint) then f[#f + 1] = "GetUserWaypoint" end
+  if not (C_Map and C_Map.ClearUserWaypoint) then f[#f + 1] = "ClearUserWaypoint" end
+  if not (UiMapPoint and UiMapPoint.CreateFromCoordinates) then f[#f + 1] = "UiMapPoint" end
+  if not CreateVector2D then f[#f + 1] = "CreateVector2D" end
+  return table.concat(f, ", ")
+end
+local function WpPunkt(map, x, y)
+  if UiMapPoint and UiMapPoint.CreateFromCoordinates then
+    local ok, pt = pcall(UiMapPoint.CreateFromCoordinates, map, x, y)
+    if ok and pt then return pt end
+  end
+  local pos = CreateVector2D and CreateVector2D(x, y) or { x = x, y = y }
+  return { uiMapID = map, position = pos }
 end
 -- nil: gar kein Punkt gesetzt, true: unserer, false: einer vom Spieler
 local function WpOurs()
+  if not C_Map.GetUserWaypoint then return wp.point and true or nil end
   local ok, p = pcall(C_Map.GetUserWaypoint)
   if not ok or not p then return nil end
   local o = wp.point
@@ -639,7 +717,7 @@ local function WpOurs()
     and math.abs((p.position.y or 0) - o.position.y) < 1e-4
 end
 local function WpClear()
-  if wp.point and WpOurs() == true then pcall(C_Map.ClearUserWaypoint) end
+  if wp.point and WpOurs() == true and C_Map.ClearUserWaypoint then pcall(C_Map.ClearUserWaypoint) end
   wp.point, wp.key = nil, nil
 end
 function ns.WpTick()
@@ -647,10 +725,17 @@ function ns.WpTick()
     if not wp.said and ns.TestLog then wp.said = true; ns.TestLog("MARKE", "Welt Punkt: Spiel hat keine Kartenpunkte (C_Map.SetUserWaypoint fehlt)") end
     return
   end
+  if not wp.saidOk and ns.TestLog then wp.saidOk = true; local f = WpFehlt(); ns.TestLog("MARKE", "Welt Punkt: Kartenpunkte da" .. (f ~= "" and (", fehlt: " .. f) or ", alles da")) end
   local db = ns.db
   -- 1.1 (P48): nur wenn in den Einstellungen gewaehlt (db.worldPin == true), nicht mehr von selbst
-  local on = db and db.worldPin == true and not db.paused and db.optMode
-  local st = on and ns.OptTarget and ns.OptTarget()
+  -- 1.5.00007 (A067, S 18:47): bei Objekt Gebern und Item Start Quests von selbst (ausser worldPin ausdruecklich aus)
+  local st0 = db and not db.paused and db.optMode and ns.OptTarget and ns.OptTarget()
+  local auto = false
+  if st0 and db.worldPin ~= false then
+    for _, a in ipairs(st0.acts or {}) do if a.k == "A" and (a.objGeber or a.startItem or a.bagItem) then auto = true; break end end
+  end
+  local on = db and (db.worldPin == true or auto) and not db.paused and db.optMode
+  local st = on and st0
   if not (st and st.map and st.x and st.y) or (ns.InInstance and ns.InInstance()) then WpClear(); return end
   local key = st.map .. ":" .. math.floor(st.x * 1000) .. ":" .. math.floor(st.y * 1000)
   local ours = WpOurs()
@@ -660,7 +745,7 @@ function ns.WpTick()
     local okC, can = pcall(C_Map.CanSetUserWaypointOnMap, st.map)
     if okC and not can then WpClear(); return end
   end
-  local okP, pt = pcall(UiMapPoint.CreateFromCoordinates, st.map, st.x, st.y)
+  local okP, pt = pcall(WpPunkt, st.map, st.x, st.y)
   if not (okP and pt) then return end
   if pcall(C_Map.SetUserWaypoint, pt) then
     wp.point, wp.key = pt, key

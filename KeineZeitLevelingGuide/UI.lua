@@ -379,6 +379,8 @@ function ns.RestQuestsRoute()
   if not ns.db then return end
   if ns.ProfileOf and ns.ProfileOf(ns.db.opt) ~= "level" and ns.ProfileSave then ns.ProfileSave() end
   ns.db.profileCur = "level"
+  if ns.QuestsOff and ns.QuestsOff() then ns.Print(TR"Questen sind beendet. Erst Questen wieder an im Mini Fenster Menü."); return end
+  ns.restChunkN = 0   -- 1.5.00029: von Hand wieder bis zur Grenze nachholen
   if ns.AutoOpt then ns.AutoOpt("hand") end
 end
 -- laeuft gerade eine Farm Route (Berufe, Gold Mobs, Ruf Mobs, Gold oder Ruf Quests)?
@@ -397,6 +399,9 @@ function ns.ExtraStop()
     if o.prof and ns.ProfFinish then ns.ProfFinish() end
     o.idx = #(o.steps or {}) + 1
     if ns.ProfileBackToLevel then ns.ProfileBackToLevel() end
+    -- 1.5.00029 (Review D1.3): Questen beendet: auch die zurueck geholte Leveling Route ohne Schritt
+    local lo = ns.QuestsOff and ns.QuestsOff() and ns.db.opt
+    if lo and lo.steps and ns.ProfileOf and ns.ProfileOf(lo) == "level" then lo.idx = #lo.steps + 1 end
     return
   end
   -- laeuft gerade die Leveling Route: die gemerkte Tour wegwerfen
@@ -457,8 +462,17 @@ local MENU = {
     tip = TR"Du bist auf Max Level: rechnet eine Route mit allen Quests, die du noch machen kannst.",
     rel = function()
       local maxL = (GetMaxPlayerLevel and GetMaxPlayerLevel()) or 60
-      return (UnitLevel("player") or 0) >= maxL and not (ns.ProfileOf and ns.db and ns.ProfileOf(ns.db.opt) == "extra")
+      return (UnitLevel("player") or 0) >= maxL and not (ns.db and ns.db.questsOff) and not (ns.ProfileOf and ns.db and ns.ProfileOf(ns.db.opt) == "extra")
     end },
+  -- 1.5.00028 (A203, S 14:43): auf Max Level Quests ganz aus, damit nichts mehr gerechnet wird
+  { TR"Questen beenden", nil, function() if ns.SetQuestsOff then ns.SetQuestsOff(true) end end, half = true,
+    tip = TR"Du bist auf Max Level: keine Quest Route mehr, es wird nichts mehr dafür gerechnet. Berufe, Farmen, Dungeons und Ruf gehen weiter.",
+    rel = function()
+      local maxL = (GetMaxPlayerLevel and GetMaxPlayerLevel()) or 60
+      return (UnitLevel("player") or 0) >= maxL and not (ns.db and ns.db.questsOff)
+    end },
+  { TR"Questen wieder an", nil, function() if ns.SetQuestsOff then ns.SetQuestsOff(false) end end, half = true,
+    tip = TR"Die Quest Route rechnet wieder.", rel = function() return ns.db and ns.db.questsOff and true or false end },
   { TR"Farmen stoppen", nil, function() if ns.ExtraStop then ns.ExtraStop() end end, half = true, stop = true,
     tip = TR"Beendet die Farm Route oder Tour. Danach geht die Leveling Route weiter.",
     rel = function() return ns.ProfileExtraName and ns.ProfileExtraName() ~= nil end },
@@ -1023,8 +1037,23 @@ local function BuildHud0()
   end)
   hud:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
+  -- 1.5.00030 (Fable B8, N.4 Gegenstueck): Texte im Mini Fenster nur setzen, wenn sie sich aendern (SetText loest im Spiel
+  -- jedes Mal ein neues Layout aus), Kasten nur neu ankern, wenn sich die Hoehe aendert. Ergebnis gleich: verglichen wird
+  -- mit dem Text, der wirklich im Feld steht (GetText), nicht mit einem Merker. Zaehler in ns.hudStat (upd, set, gleich, same)
+  local HS = { upd = 0, set = 0, gleich = 0, same = 0 }
+  ns.hudStat = HS
+  local function TX(f, t)
+    t = t or ""
+    if f.GetText and f:GetText() == t then HS.gleich = HS.gleich + 1; return end   -- ohne GetText (Sim Attrappe) wie vorher
+    HS.set = HS.set + 1
+    f:SetText(t)
+  end
   local function Update()
     if not hud:IsShown() then return end
+    HS.upd = HS.upd + 1
+    if HS.upd % 600 == 0 and ns.TestLog then   -- etwa alle 10 Min: wie viel SetText gespart wurde (B8 Messung)
+      ns.TestLog("LEISTUNG", ("Mini Fenster Texte: %d Takte, %d gesetzt, %d gleich, Kaesten %d gleich"):format(HS.upd, HS.set, HS.gleich, HS.same))
+    end
     if hud.ext and hud.ext:IsShown() and hud.ShowMenu then
       local sig = tostring(ns.ProfileOf and ns.ProfileOf(ns.db.opt)) .. "|" .. tostring(ns.ProfileExtraName and ns.ProfileExtraName()) .. "|" .. tostring(IsInGroup and IsInGroup())
         .. "|" .. tostring(ns.navi and (ns.navi.hidden and "aus" or "an") or "-")
@@ -1073,15 +1102,15 @@ local function BuildHud0()
         progress = TR"Nichts wird gerechnet. Weiter: Menü, Weitermachen" }
     end
     local s = ns.Stats and ns.Stats() or {}
-    hud.zone:SetText(i.zone or s.zone or "?")
+    TX(hud.zone, i.zone or s.zone or "?")
     -- langer Zonen Name: kurz "Zone, 12/57", damit nichts abgeschnitten wird
     if i.zoneIdx and i.zoneTotal and not i.back then
       local fw, sw = hud.zone:GetWidth() or 0, hud.zone:GetStringWidth() or 0
-      if fw > 20 and sw > fw then hud.zone:SetText(("%s, %d/%d"):format(i.zoneName or "?", i.zoneIdx, i.zoneTotal)) end
+      if fw > 20 and sw > fw then TX(hud.zone, ("%s, %d/%d"):format(i.zoneName or "?", i.zoneIdx, i.zoneTotal)) end
     end
     -- zweite Zeile: danach die naechste Zone (sonst nichts, dann ruecken die Zeilen hoch)
     local nxt = (not ns.db.paused and not i.back and i.nextZone) and ((TR"danach %s"):format(i.nextZone)) or nil
-    hud.step:SetText(nxt or "")
+    TX(hud.step, nxt or "")
     hud.step:SetShown(nxt ~= nil)
     local hd = nxt and 11 or 0
     -- 1.4zzp (P217 tickprof, UI.lua:1026 5 %): neu ankern nur, wenn sich die Hoehe aendert (sonst rechnet das Layout jedes Mal)
@@ -1098,18 +1127,18 @@ local function BuildHud0()
     local c = i.col or { 0.6, 0.6, 0.6 }
     hud.stripe:SetColorTexture(c[1], c[2], c[3], 1)
     if i.finished then
-      hud.kind:SetText(TR"|cff40ff40Zone fertig|r")
-      hud.target:SetText("")
-      hud.dist:SetText("")
+      TX(hud.kind, TR"|cff40ff40Zone fertig|r")
+      TX(hud.target, "")
+      TX(hud.dist, "")
     elseif i.name then
-      hud.kind:SetText((TR"|cff%02x%02x%02x%s|r"):format(math.floor(c[1] * 255), math.floor(c[2] * 255), math.floor(c[3] * 255), (i.kind or ""):upper()))
+      TX(hud.kind, (TR"|cff%02x%02x%02x%s|r"):format(math.floor(c[1] * 255), math.floor(c[2] * 255), math.floor(c[3] * 255), (i.kind or ""):upper()))
       -- 1.1 (P40): jetzige Quest heller und dezent nach Art gefaerbt
-      hud.target:SetText(i.tint and ("|cff" .. i.tint .. tostring(i.name) .. "|r") or i.name)
-      hud.dist:SetText(i.dist and (TR"%d yd  %s"):format(i.dist, i.time) or "")
+      TX(hud.target, i.tint and ("|cff" .. i.tint .. tostring(i.name) .. "|r") or i.name)
+      TX(hud.dist, i.dist and (TR"%d yd  %s"):format(i.dist, i.time) or "")
     else
-      hud.kind:SetText("")
-      hud.target:SetText(TR"Keine Route hier")
-      hud.dist:SetText("")
+      TX(hud.kind, "")
+      TX(hud.target, TR"Keine Route hier")
+      TX(hud.dist, "")
     end
     local extra = {}
     -- 1.2a (P44): Hinweis Schritt oben mit Knopf Ueberspringen
@@ -1133,6 +1162,8 @@ local function BuildHud0()
     local hh = (not i.navi) and ns.ZielHoehe and ns.ZielHoehe()
     if hh and not small then table.insert(extra, "|cffc8e6ff" .. hh .. "|r") end
     if i.progress then table.insert(extra, "|cffff66cc" .. i.progress .. "|r") end
+    -- 00041c (A358 1): bei der Entdecker Tour die geschaetzte Restzeit fuer alle offenen Orte
+    if not ns.db.paused and ns.ExploreRest then local okE, te = pcall(ns.ExploreRest); if okE and te then table.insert(extra, "|cff80d0ff" .. te .. "|r") end end
     if i.along and #i.along > 0 and not small then
       local a2 = {}
       for k = 1, math.min(2, #i.along) do a2[k] = i.along[k] end
@@ -1215,7 +1246,7 @@ local function BuildHud0()
     local gt = ns.GoldTargetLine and ns.GoldTargetLine()
     if gt then table.insert(extra, "|cffffd100" .. gt .. "|r") end
     if small then while #extra > 3 do table.remove(extra) end end
-    hud.extra:SetText(table.concat(extra, "\n"))
+    TX(hud.extra, table.concat(extra, "\n"))
     if hud.bPause then
       local paused = ns.db and ns.db.paused
       local tx = paused and TR"Weitermachen" or TR"Pause"
@@ -1229,6 +1260,8 @@ local function BuildHud0()
     end
     local extraH = (#extra > 0) and (hud.extra:GetStringHeight() + 3) or 0
     local function Place(f, y)
+      if f.placeY == y then HS.same = HS.same + 1; return end   -- 1.5.00030 (B8): nur neu ankern, wenn sich die Hoehe aendert
+      f.placeY = y
       f:ClearAllPoints()
       f:SetPoint("TOPLEFT", hud.target, "BOTTOMLEFT", 0, -6 - y)
       f:SetPoint("RIGHT", hud, "RIGHT", -8, 0)
@@ -1248,7 +1281,7 @@ local function BuildHud0()
     local pend = ns.unlockPending and ns.unlockPending[1]
     if pend and not small and not nw then
       Place(hud.hint, used)
-      hud.hint.text:SetText((TR"Neu: %s, Klick für die Erklärung"):format(ns.UnlockName(pend)))
+      TX(hud.hint.text, (TR"Neu: %s, Klick für die Erklärung"):format(ns.UnlockName(pend)))
       hud.hint:Show()
       used = used + Fit(hud.hint)
     else
@@ -1258,7 +1291,7 @@ local function BuildHud0()
     if i.skip and not small and not nw then
       hud.skip.tip = i.skip.text
       Place(hud.skip, used)
-      hud.skip.text:SetText(i.skip.zone and TR"|cffff9030Zu hoch:|r weiter nach " .. ns.ZoneName(i.skip.zone)
+      TX(hud.skip.text, i.skip.zone and TR"|cffff9030Zu hoch:|r weiter nach " .. ns.ZoneName(i.skip.zone)
         or (TR"|cffff9030Zu hoch:|r %d Punkte überspringen"):format(i.skip.count))
       hud.skip:Show()
       used = used + 26
@@ -1271,11 +1304,11 @@ local function BuildHud0()
     if not nw and (ns.serviceTarget or sh) then
       Place(hud.svc, used)
       if ns.serviceTarget and ns.serviceTarget.kind == "navi" then
-        hud.svc.text:SetText(TR"|cff4dccffNavi aktiv|r  |cff9d9d9d(Klick: ausblenden, zurück zur Route)|r")
+        TX(hud.svc.text, TR"|cff4dccffNavi aktiv|r  |cff9d9d9d(Klick: ausblenden, zurück zur Route)|r")
       elseif ns.serviceTarget then
-        hud.svc.text:SetText(TR"|cff4dccffZiel:|r " .. (ns.serviceTarget.name or "?") .. TR"  |cff9d9d9d(Klick: zurück)|r")
+        TX(hud.svc.text, TR"|cff4dccffZiel:|r " .. (ns.serviceTarget.name or "?") .. TR"  |cff9d9d9d(Klick: zurück)|r")
       else
-        hud.svc.text:SetText("|cff4dccff>|r " .. sh.text)
+        TX(hud.svc.text, "|cff4dccff>|r " .. sh.text)
       end
       -- 1.4e (P150 Punkt 1, Pr fenster Mini 1x rot auf 1.4c): jede Info hat ein x, auch "Pfeil zeigt zu" (x = zurueck zur Route)
       hud.svcX:Show()
@@ -1301,11 +1334,11 @@ local function BuildHud0()
         if #names > 0 then table.insert(gl, 1, TR"|cffff9030Warte auf:|r " .. table.concat(names, ", ")) end
       end
       Place(hud.group, used)
-      hud.group:SetText(table.concat(gl, "\n"))
+      TX(hud.group, table.concat(gl, "\n"))
       hud.group:Show()
       used = used + hud.group:GetStringHeight() + 6
     else
-      hud.group:SetText("")
+      TX(hud.group, "")
       hud.group:Hide()
     end
     -- unten: Knoepfe Zurueck, Weiter, Menue immer; XP und Tempo nur im normalen Mini Fenster
@@ -1316,14 +1349,25 @@ local function BuildHud0()
       hud:SetHeight(58 + hd + tExtra + used + 30 + rbH)
       return
     end
-    hud.xbar:ClearAllPoints()
-    hud.xbar:SetPoint("BOTTOMLEFT", 10, 44); hud.xbar:SetPoint("BOTTOMRIGHT", -8, 44)
-    hud.foot:ClearAllPoints(); hud.foot:SetPoint("BOTTOMLEFT", 10, 31)
-    hud.foot2:ClearAllPoints(); hud.foot2:SetPoint("BOTTOMRIGHT", -9, 31)
+    if not hud.footPlaced then   -- 1.5.00030 (B8): feste Stellen, einmal reicht
+      hud.footPlaced = true
+      hud.xbar:ClearAllPoints()
+      hud.xbar:SetPoint("BOTTOMLEFT", 10, 44); hud.xbar:SetPoint("BOTTOMRIGHT", -8, 44)
+      hud.foot:ClearAllPoints(); hud.foot:SetPoint("BOTTOMLEFT", 10, 31)
+      hud.foot2:ClearAllPoints(); hud.foot2:SetPoint("BOTTOMRIGHT", -9, 31)
+    end
     hud.xpend:Hide(); hud.xbar.pend = nil
-    if s.xpFrac then
+    -- 1.5.00030 (S Meldung 21.11. 20:36, A221 b): ab Max Level kein XP Balken und kein XP pro Stunde, dafuer das Lauftempo
+    local maxL = (GetMaxPlayerLevel and GetMaxPlayerLevel()) or 60
+    local amMax = (s.level or 0) >= maxL
+    if amMax then
+      local sp = s.speedPct or 100
+      hud.xbar:SetValue(math.min(1, sp / 200))
+      TX(hud.xtext, (TR"Level %d  Lauftempo %d%%"):format(s.level, sp))
+      TX(hud.xright, "")
+    elseif s.xpFrac then
       hud.xbar:SetValue(s.xpFrac)
-      hud.xtext:SetText((TR"Level %d  %d%%"):format(s.level, math.floor(s.xpFrac * 100)))
+      TX(hud.xtext, (TR"Level %d  %d%%"):format(s.level, math.floor(s.xpFrac * 100)))
       if s.pendXP and s.pendLevel then
         local to = (s.pendLevel > s.level) and 1 or math.min(1, s.pendFrac or 0)
         local w = hud.xbar:GetWidth() or 0
@@ -1335,34 +1379,35 @@ local function BuildHud0()
         hud.xbar.pend = { xp = s.pendXP, n = s.qDone or 0, lv = s.pendLevel, pct = pct }
         -- 1.3x (P108): wie frueher "Level 29  55 % + 40 % Abgabe", reicht es fuer ein Level: "+ Abgabe > Level 30 12 %"
         if s.pendLevel > s.level then
-          hud.xtext:SetText((TR"Level %d  %d%%  |cffe0a0e0+ Abgabe > %d  %d%%|r"):format(s.level, math.floor(s.xpFrac * 100), s.pendLevel, pct))
+          TX(hud.xtext, (TR"Level %d  %d%%  |cffe0a0e0+ Abgabe > %d  %d%%|r"):format(s.level, math.floor(s.xpFrac * 100), s.pendLevel, pct))
         else
           local add = math.max(0, pct - math.floor(s.xpFrac * 100))
-          hud.xtext:SetText((TR"Level %d  %d%%  |cffe0a0e0+ %d%% Abgabe|r"):format(s.level, math.floor(s.xpFrac * 100), add))
+          TX(hud.xtext, (TR"Level %d  %d%%  |cffe0a0e0+ %d%% Abgabe|r"):format(s.level, math.floor(s.xpFrac * 100), add))
         end
       end
       -- 1.1 (P56): mit offenen Abgaben gerechnet, reicht die Abgabe schon: "Lvl 16 nach Abgabe"
-      if s.levelAfterTurnIn then hud.xright:SetText((TR"Lvl %d nach Abgabe"):format(s.level + 1))
-      else hud.xright:SetText(s.nextLevel and (TR"%s bis Lvl %d"):format(s.nextLevelText or s.fmt(s.nextLevel), s.level + 1) or "") end
+      if s.levelAfterTurnIn then TX(hud.xright, (TR"Lvl %d nach Abgabe"):format(s.level + 1))
+      else TX(hud.xright, s.nextLevel and (TR"%s bis Lvl %d"):format(s.nextLevelText or s.fmt(s.nextLevel), s.level + 1) or "") end
     else
       hud.xbar:SetValue(0)
-      hud.xtext:SetText((TR"Level %d"):format(s.level or 0))
-      hud.xright:SetText("")
+      TX(hud.xtext, (TR"Level %d"):format(s.level or 0))
+      TX(hud.xright, "")
     end
-    hud.foot:SetText(s.xph and s.xph > 0 and (s.num(s.xph) .. TR" XP pro Stunde") or TR"XP pro Stunde wird gemessen")
+    if amMax then TX(hud.foot, "")
+    else TX(hud.foot, s.xph and s.xph > 0 and (s.num(s.xph) .. TR" XP pro Stunde") or TR"XP pro Stunde wird gemessen") end
     -- klarer als "1 fertig": so viele Quests im Log sind fertig zum Abgeben; dahinter dein Lauftempo
     -- (beides zusammen war zu breit fuer die Zeile: dann nur "zum Abgeben", das Tempo ist dann weniger wichtig)
     if s.qDone and s.qDone > 0 then
-      hud.foot2:SetText(s.qDone == 1 and TR"|cff40ff401 Quest fertig zum Abgeben|r" or (TR"|cff40ff40%d Quests fertig zum Abgeben|r"):format(s.qDone))
+      TX(hud.foot2, s.qDone == 1 and TR"|cff40ff401 Quest fertig zum Abgeben|r" or (TR"|cff40ff40%d Quests fertig zum Abgeben|r"):format(s.qDone))
     else
-      hud.foot2:SetText((TR"Lauftempo %d%%"):format(s.speedPct or 100))
+      TX(hud.foot2, (TR"Lauftempo %d%%"):format(s.speedPct or 100))
     end
     -- beide Texte zu breit fuer die Zeile (zb Deutsch mit "wird gemessen"): links kurz
     do
       local W = hud:GetWidth() or 0
       local fw, f2 = hud.foot:GetStringWidth() or 0, hud.foot2:GetStringWidth() or 0
       if W > 0 and 10 + fw > (W - 9) - f2 - 4 then
-        hud.foot:SetText(s.xph and s.xph > 0 and (s.num(s.xph) .. TR" XP/Std") or TR"XP/Std: misst")
+        TX(hud.foot, s.xph and s.xph > 0 and (s.num(s.xph) .. TR" XP/Std") or TR"XP/Std: misst")
       end
     end
     hud:SetHeight(58 + hd + tExtra + used + 66 + rbH)
@@ -1926,6 +1971,18 @@ do
   local function BuildMenu()
     if menu then return end
     if ns.TestLogAvailable and ns.TestLogAvailable() and ns.TestLogCmd then ITEMS[#ITEMS + 1] = LOG_ITEM end
+    -- 1.5.00040 (A331 15, S 01:25): Notiz Knoepfe ein und aus, das Log laeuft weiter. Zustand in db.testerBox (gespeichert)
+    if ns.TestLogAvailable and ns.TestLogAvailable() and ns.TesterBoxUpdate then
+      ITEMS[#ITEMS + 1] = { label = function() local db = ns.db; return "|cffffd100" .. ((db and db.testerBox == false) and TR"Test Notizen ein" or TR"Test Notizen aus") .. "|r" end,
+        run = function()
+          local db = ns.db
+          if not db then return end
+          db.testerBox = (db.testerBox == false) and true or false
+          if ns.TestLog then ns.TestLog("EINSTELLUNG", "Test Notizen " .. (db.testerBox and "ein" or "aus") .. " (Minimap Menue)") end
+          pcall(ns.TesterBoxUpdate)
+          MenuLabels()
+        end }
+    end
     -- 1.4h (P188): mit dem Zusatz Addon _Test ein Eintrag "Test starten" (TestLauf.lua)
     if ns.TestAvailable and ns.TestAvailable() and ns.TestStart then
       -- 1.5a3 (M71, S 00:42): "Alle Tests" nacheinander (TestLauf.lua ns.TestAlleStart), ganz oben in der Test Gruppe
@@ -1935,6 +1992,17 @@ do
       if ns.KartenTestStart then ITEMS[#ITEMS + 1] = { label = function() return "|cffffd100" .. TR"Karten Test" .. "|r" end, run = function() ns.KartenTestStart() end } end
       -- 1.4zzh (P212 Punkt 2): Karten Test nur hier, vom Standort in den Umkreis
       if ns.KartenTestHier then ITEMS[#ITEMS + 1] = { label = function() return "|cffffd100" .. TR"Hier prüfen" .. "|r" end, run = ns.KartenTestHier } end
+      -- 1.5.00016 (A116, S 16:41): nur mit dem Test Addon, je Charakter (LevelAus.lua)
+      if ns.LevelAusToggle then ITEMS[#ITEMS + 1] = { label = function() return "|cffffd100" .. ((ns.LevelAusOn and ns.LevelAusOn()) and TR"Level Route deaktiviert" or TR"Level Route aktiviert") .. "|r" end, run = function() ns.LevelAusToggle(); MenuLabels() end } end
+      -- 1.5.00032 (A286, S 02:24): Eintraege aus dem Test Addon (KZLG_TEST.menu = { { label, tip, run }, ... }), zb API Test und Test Fenster
+      local KT = _G.KZLG_TEST
+      if type(KT) == "table" and type(KT.menu) == "table" then
+        for _, e in ipairs(KT.menu) do
+          if type(e) == "table" and e.label and type(e.run) == "function" then
+            ITEMS[#ITEMS + 1] = { label = function() return "|cffffd100" .. tostring(e.label) .. "|r" end, run = e.run, tip = e.tip }
+          end
+        end
+      end
     end
     local sepN = 0
     for _, it in ipairs(ITEMS) do if it.sep then sepN = sepN + 1 end end
@@ -1965,6 +2033,15 @@ do
       r.fs = r:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
       r.fs:SetPoint("LEFT", 6, 0)
       r:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+      -- 1.5.00032 (A286): kurzer Hinweis Text, wenn der Eintrag einen hat
+      if it.tip then
+        r:SetScript("OnEnter", function(self)
+          GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+          GameTooltip:SetText(tostring(it.tip), 1, 1, 1, 1, true)
+          GameTooltip:Show()
+        end)
+        r:SetScript("OnLeave", function() GameTooltip:Hide() end)
+      end
       r:SetScript("OnClick", function()
         menu:Hide()
         local ok, err = pcall(it.run)

@@ -270,25 +270,144 @@ end
 ------------------------------------------------------------
 -- Entdecken
 ------------------------------------------------------------
-local function Explored(map, x, y, name)
+-- 1.5.00041e (A366), 00041g: mit Gebiets Nummer (area) zaehlt nur genau dieses Gebiet als entdeckt
+-- 1.5.00062 (A418 5, S 21:15 "schon erkundete Gebiete soll der Entdecker erkennen"): der echte Karten Stand des Charakters.
+-- C_MapExplorationInfo.GetExploredMapTextures(uiMap) liefert die aufgedeckten Kartenstuecke (Groesse und Versatz). Daten\FWW_Entdecken.lua
+-- hat je Gebiet die Kartenstuecke aus WorldMapOverlay (6. Feld "w:h:ox:oy|..."). Passt ein aufgedecktes Stueck, ist das Gebiet erkundet,
+-- auch wenn es vor dem Addon, ohne Meldung oder vor einem Reload war. Je Karte 10 s gemerkt.
+local OV, ovMap, texCache = nil, nil, {}
+local function OvIndex()
+  if OV then return end
+  OV, ovMap = {}, {}
+  if type(FWW_ENTDECKEN) ~= "table" then return end
+  for map, list in pairs(FWW_ENTDECKEN) do
+    for _, e in ipairs(list) do
+      if type(e[6]) == "string" and e[6] ~= "" then OV[e[1]] = e[6]; ovMap[e[1]] = map end
+    end
+  end
+end
+local function MapTex(map)
+  local c = texCache[map]
+  local now = GetTime and GetTime() or 0
+  if c and now - c.t < 10 then return c.set end
+  local set = false
+  if C_MapExplorationInfo and C_MapExplorationInfo.GetExploredMapTextures then
+    local ok, list = pcall(C_MapExplorationInfo.GetExploredMapTextures, map)
+    if ok and type(list) == "table" then
+      set = {}
+      for _, t in ipairs(list) do
+        -- nur der Versatz zaehlt (die Groesse steht in den Daten teils doppelt, 190x180 und 256x256 fuer dasselbe Stueck)
+        if t.offsetX then set[("%d:%d"):format(t.offsetX, t.offsetY or 0)] = true end
+      end
+    end
+  end
+  texCache[map] = { t = now, set = set }
+  return set
+end
+local function ExploredOv(area)
+  OvIndex()
+  local ov, map = area and OV[area], area and ovMap[area]
+  if not (ov and map) then return nil end
+  local set = MapTex(map)
+  if not set then return nil end   -- Abfrage gibt es nicht: unbekannt
+  for ox, oy in ov:gmatch("%d+:%d+:(%d+):(%d+)") do if set[ox .. ":" .. oy] then return true end end
+  return false
+end
+ns.ExploredOv = ExploredOv
+local function Explored(map, x, y, name, area)
   local db = ns.db
   if db and db.learned and db.learned[map] and name and db.learned[map][name] then return true end
+  if area and db and db.learnedArea and db.learnedArea[area] then return true end   -- 1.5.00041g: vom Spiel gemeldet
+  if area and ExploredOv(area) then return true end   -- 1.5.00062 (A418 5): Karten Stand
   if C_MapExplorationInfo and C_MapExplorationInfo.GetExploredAreaIDsAtPosition and CreateVector2D then
     local ok, ids = pcall(C_MapExplorationInfo.GetExploredAreaIDsAtPosition, map, CreateVector2D(x, y))
-    if ok and type(ids) == "table" and #ids > 0 then return true end
+    if ok and type(ids) == "table" and #ids > 0 then
+      if not area then return true end
+      for _, id in ipairs(ids) do if id == area then return true end end
+    end
   end
   return false
 end
 ns.TourExplored = Explored
+
+-- 1.5.00041d (A365): Weg einer Tour Strecke fuer die Karte, ueber das Netz (Karte.PathPts, sonst das Raster), je Strecke
+-- gemerkt. Rueckgabe: Punkte, oder nil, false (Luftlinie ist frei), oder nil, true (kein Weg, keine Linie zeichnen)
+local legCache, legN = {}, 0
+function ns.TourLegPath(m, fx, fy, tx, ty)
+  local key = ("%d:%.3f:%.3f:%.3f:%.3f:%d"):format(m, fx, fy, tx, ty, ns.blockRev or 0)
+  local c = legCache[key]
+  if c then return c.p, c.no end
+  local p, no = nil, false
+  local K = ns.Karte
+  if K and K.PathPts and K.HasZone and K.HasZone(m) then
+    local ok, pts, why = pcall(K.PathPts, m, fx, fy, tx, ty)
+    if ok and type(pts) == "table" and #pts > 0 then p = pts
+    elseif ok and why == "free" then p = nil
+    else
+      local ok2, g = pcall(ns.WalkPath or function() end, m, fx, fy, tx, ty)
+      if ok2 and type(g) == "table" and #g > 0 then p = g else no = true end
+    end
+  elseif ns.WalkPath then
+    local ok2, g = pcall(ns.WalkPath, m, fx, fy, tx, ty)
+    if ok2 and type(g) == "table" and #g > 0 then p = g end
+  end
+  if no and ns.TestLog then ns.TestLog("KARTE", ("Tour Strecke ohne Netz Weg: Karte %d %.3f,%.3f nach %.3f,%.3f"):format(m, fx, fy, tx, ty)) end
+  legN = legN + 1
+  if legN > 400 then legCache, legN = {}, 0 end
+  legCache[key] = { p = p, no = no }
+  return p, no
+end
+
+-- 00041c (A358 1, S Ja 21:09): Restzeit der Entdecker Tour fuers Mini Fenster, nur wenn diese Tour laeuft. Zeit aus den
+-- Schritt Zeiten der Tour (Laufweg wie bei der Quest Route), Zahl = offene E Schritte ab dem jetzigen. Hoechstens alle 10 s neu
+local exCache = {}
+function ns.ExploreRest()
+  local opt = ns.db and ns.db.opt
+  if not (opt and opt.tour == "TourExplore" and opt.steps) then return nil end
+  local i0 = opt.idx or 1
+  local key = ("%s:%d:%d:%d"):format(tostring(opt), i0, #opt.steps, math.floor((GetTime and GetTime() or 0) / 10))
+  if exCache.key == key then return exCache.txt end
+  local n = 0
+  for i = i0, #opt.steps do
+    for _, a in ipairs(opt.steps[i].acts or {}) do
+      if a.k == "E" and not (ns.OptActDone and ns.OptActDone(a)) then n = n + 1 end
+    end
+  end
+  local last, before = opt.steps[#opt.steps], opt.steps[i0 - 1]
+  local rest = math.max(0, (last and last.t or 0) - (before and before.t or 0))
+  local h, m = math.floor(rest / 3600), math.floor(rest % 3600 / 60)
+  local zeit = h > 0 and ("%d h %02d"):format(h, m) or ("%d min"):format(math.max(1, m))
+  local txt = n > 0 and (TR"Entdecken: noch %s für %d Orte"):format(zeit, n) or nil
+  exCache.key, exCache.txt = key, txt
+  return txt
+end
 
 function ns.TourExplore()
   local s = Start()
   if not s then ns.Print(TR"Keine Position gefunden"); return end
   local reach = ns.TravelReach and ns.TravelReach(s.cont) or { [s.cont] = true }
   local L = UnitLevel("player")
-  local pts, skipped = {}, 0
+  local pts, skipped, moved, schon = {}, 0, 0, 0
   local learned = (ns.db and ns.db.learned) or {}
-  for map, list in pairs(ns.routes or {}) do
+  -- 1.5.00041e (A366, S 02:55 "die Punkte loesen das Entdecken nicht aus"): Orte aus den eigenen Spieldaten
+  -- (Daten\FWW_Entdecken.lua: je Gebiet ein Punkt IM Gebiet, mit Gebiets Nummer). Fehlt die Datei: alte Liste ns.routes
+  local quelle = ns.routes or {}
+  if type(FWW_ENTDECKEN) == "table" and next(FWW_ENTDECKEN) then
+    quelle = {}
+    for map, list in pairs(FWW_ENTDECKEN) do
+      local l = {}
+      local la = ns.db and ns.db.learnedArea
+      for _, e in ipairs(list) do
+        -- 1.5.00041g (A371 6): wo das Spiel die Entdeckung wirklich ausgeloest hat, ist der bessere Punkt
+        local g = la and la[e[1]]
+        local x, y = e[2], e[3]
+        if g and g[1] == map then x, y = g[2], g[3] end
+        l[#l + 1] = { x, y, (ns.EN and e[5] ~= "" and e[5]) or e[4], area = e[1] }
+      end
+      quelle[map] = l
+    end
+  end
+  for map, list in pairs(quelle) do
     local z = ns.zones and ns.zones[map]
     local tooHigh = z and z.min and z.min > L + 8
     -- Zonen der anderen Fraktion (Startgebiete, Hauptstaedte) nicht zum Entdecken schicken
@@ -296,21 +415,145 @@ function ns.TourExplore()
     for _, p in ipairs(enemy and {} or list) do
       local lp = learned[map] and learned[map][p[3]]
       local x, y = lp and lp[1] or p[1], lp and lp[2] or p[2]
-      if not Explored(map, x, y, p[3]) then
+      if Explored(map, x, y, p[3], p.area) then schon = schon + 1 else
+        -- 1.5.00041d (A365 2 und 3): Punkt nicht vom Netz erreichbar (Berg, Wasser, abseits): auf den naechsten erreichbaren
+        -- Punkt ziehen, hoechstens 120 yd weit (sonst bleibt er, der Pfeil fuehrt dann so nah wie moeglich)
+        local K = ns.Karte
+        if K and K.ReachOK and K.ReachPoint and K.HasZone and K.HasZone(map) then
+          local okR, reach = pcall(K.ReachOK, map, x, y)
+          if okR and reach == false then
+            local okP, rx, ry, rd = pcall(K.ReachPoint, map, x, y)
+            -- 1.5.00062 (A418): hoechstens 60 yd (vorher 120), weiter weg liegt der Punkt oft schon im Nachbar Gebiet und zaehlt nicht
+            if okP and rx and rd and rd <= 60 then x, y, moved = rx, ry, moved + 1 end
+          end
+        end
         if tooHigh then
           skipped = skipped + 1
         else
           local c, wx, wy = World(map, x, y)
           if c and reach[c] then
             table.insert(pts, { map = map, x = x, y = y, cont = c, wx = wx, wy = wy, dur = 3,
-              act = { k = "E", name = p[3], quest = p[3], x = x, y = y, map = map } })
+              act = { k = "E", name = p[3], quest = p[3], x = x, y = y, map = map, area = p.area } })
           end
         end
       end
     end
   end
+  if moved > 0 and ns.TestLog then ns.TestLog("KARTE", ("Entdecken: %d Punkte auf den naechsten erreichbaren Punkt gezogen"):format(moved)) end
+  -- 1.5.00062 (A418): wie viele schon erkundet sind (Karten Stand, Meldungen) und ob die Abfrage des Karten Stands geht
+  if ns.TestLog then
+    OvIndex()
+    local s0 = Start()
+    local geht = s0 and MapTex(s0.map)
+    ns.TestLog("ENTDECKEN", ("Tour: %d offen, %d schon erkundet, Karten Stand Abfrage %s"):format(#pts, schon, geht and "ja" or (geht == false and "nein" or "?")))
+  end
   Run(TR"Alles entdecken", pts, skipped > 0 and ("(" .. skipped .. TR" Gebiete in zu hohen Zonen ausgelassen)") or "", "TourExplore")
 end
+
+-- 1.5.00041g (A371 8, R Review 7 und 8, ersetzt die laufende Route aus 00041e): fester Rundgang, unterwegs nur repariert.
+-- Alle 5 s nur Luftlinie zum Ziel pruefen (billig), kein Neu Rechnen. Reparaturen:
+--   nicht erreichbar: 60 s lang nicht 5 yd naeher -> Ort ans Ende, als uebersprungen gemerkt (am Ende gelistet)
+--   weit abgewichen: ein spaeterer offener Ort derselben Karte ist nach Luftlinie halb so weit wie das Ziel und nach Laufzeit
+--   mindestens 20 Prozent schneller -> ab dort weiter, die uebersprungenen Orte dazwischen ans Ende (Reihenfolge bleibt)
+-- Entdeckt zaehlt nur, was das Spiel sagt (Karten Stand C_MapExplorationInfo oder die Entdeckt Meldung, Core.lua OnExplored).
+local LIVE = { ziel = nil, best = nil, seit = 0, wechsel = 0 }
+local function ExploreLive()
+  local opt = ns.db and ns.db.opt
+  if busy or not (opt and opt.tour == "TourExplore" and opt.steps) then return end
+  local now = GetTime()
+  local i0 = opt.idx or 1
+  local cur = opt.steps[i0]
+  local ca = cur and cur.acts and cur.acts[1]
+  -- Ende der Tour: einmal sagen, was offen blieb (A371 11)
+  if not cur and not opt.offenGesagt then
+    opt.offenGesagt = true
+    local o = ns.ExploreOffen() or {}
+    if #o > 0 and ns.Print then ns.Print((TR"Entdecken fertig, offen: %s"):format(table.concat(o, ", "))) end
+    if ns.TestLog then ns.TestLog("PFEIL", ("Entdecken fertig, offen %d: %s"):format(#o, table.concat(o, ", "))) end
+    return
+  end
+  -- 1.5.00062 (A418 5): Orte, die inzwischen erkundet sind (unterwegs, vor einem Reload, beim Zonen Wechsel), aus dem Rest nehmen
+  do
+    local weg = 0
+    for i = #opt.steps, i0 + 1, -1 do
+      local st = opt.steps[i]
+      local a = st.acts and st.acts[1]
+      if a and a.k == "E" and Explored(a.map, a.x, a.y, a.name, a.area) then table.remove(opt.steps, i); weg = weg + 1 end
+    end
+    if weg > 0 then
+      if ns.TestLog then ns.TestLog("ENTDECKEN", ("%d Orte schon erkundet, aus der Tour genommen"):format(weg)) end
+      if ns.Draw then ns.Draw() end
+    end
+  end
+  if not (ca and ca.k == "E") or Explored(ca.map, ca.x, ca.y, ca.name, ca.area) then LIVE.ziel = nil; return end
+  local s = Start()
+  if not s or s.map ~= cur.map then return end
+  local c0, wx0, wy0 = World(cur.map, cur.x, cur.y)
+  if not c0 then return end
+  local d0 = math.sqrt((s.wx - wx0) ^ 2 + (s.wy - wy0) ^ 2)
+  -- nicht erreichbar
+  if LIVE.ziel ~= cur then LIVE.ziel, LIVE.best, LIVE.seit = cur, d0, now end
+  if d0 < LIVE.best - 5 then LIVE.best, LIVE.seit = d0, now end
+  if now - LIVE.seit > 60 and d0 > 30 then
+    table.remove(opt.steps, i0)
+    if cur.uebersprungen then
+      -- zweites Mal nicht erreicht: raus, kommt in die Offen Liste (kein Kreisen am Ende)
+      opt.offen = opt.offen or {}
+      opt.offen[#opt.offen + 1] = tostring(ca.name)
+    else
+      cur.uebersprungen = true
+      table.insert(opt.steps, cur)
+    end
+    LIVE.ziel = nil
+    if ns.TestLog then ns.TestLog("PFEIL", ("Entdecken: %s 60 s nicht naeher (%d yd), %s"):format(tostring(ca.name), math.floor(d0), cur.uebersprungen and opt.offen and opt.offen[#opt.offen] == tostring(ca.name) and "raus, offen" or "ans Ende")) end
+    if ns.Draw then ns.Draw() end
+    return
+  end
+  -- weit abgewichen
+  if d0 < 300 then return end
+  local j, dj = nil, nil
+  for i = i0 + 1, math.min(#opt.steps, i0 + 10) do
+    local st = opt.steps[i]
+    local a = st.acts and st.acts[1]
+    if not (a and a.k == "E") then break end
+    if st.map == s.map and not st.uebersprungen and not Explored(a.map, a.x, a.y, a.name, a.area) then
+      local c, wx, wy = World(st.map, st.x, st.y)
+      if c then
+        local d = math.sqrt((s.wx - wx) ^ 2 + (s.wy - wy) ^ 2)
+        if d < d0 * 0.5 and (not dj or d < dj) then j, dj = i, d end
+      end
+    end
+  end
+  if not j then return end
+  SPEED = ns.PlanSpeed and ns.PlanSpeed() or ns.speed or 7
+  local cj, wxj, wyj = World(opt.steps[j].map, opt.steps[j].x, opt.steps[j].y)
+  local tj = T(s, { map = opt.steps[j].map, x = opt.steps[j].x, y = opt.steps[j].y, cont = cj, wx = wxj, wy = wyj })
+  local tc = T(s, { map = cur.map, x = cur.x, y = cur.y, cont = c0, wx = wx0, wy = wy0 })
+  if not (tj < tc * 0.8) then return end
+  local hinten = {}
+  for _ = i0, j - 1 do hinten[#hinten + 1] = table.remove(opt.steps, i0) end
+  for _, st in ipairs(hinten) do table.insert(opt.steps, st) end
+  LIVE.ziel, LIVE.wechsel = nil, LIVE.wechsel + 1
+  if ns.TestLog then ns.TestLog("PFEIL", ("Entdecken: abgewichen, weiter bei %s (%d s statt %d s), %d Orte ans Ende"):format(tostring(opt.steps[i0].acts[1].name), math.floor(tj), math.floor(tc), #hinten)) end
+  if ns.Draw then ns.Draw() end
+  if ns.RefreshHud then ns.RefreshHud() end
+end
+ns.ExploreLive = ExploreLive
+-- am Ende der Tour: was offen blieb und warum (A371 11)
+function ns.ExploreOffen()
+  local opt = ns.db and ns.db.opt
+  if not (opt and opt.tour == "TourExplore" and opt.steps) then return nil end
+  local out = {}
+  for _, n in ipairs(opt.offen or {}) do out[#out + 1] = ("%s (%s)"):format(n, TR"nicht erreicht") end
+  for _, st in ipairs(opt.steps) do
+    local a = st.acts and st.acts[1]
+    if a and a.k == "E" and not Explored(a.map, a.x, a.y, a.name, a.area) then
+      out[#out + 1] = ("%s (%s)"):format(tostring(a.name), st.uebersprungen and TR"nicht erreicht" or TR"offen")
+    end
+  end
+  return out
+end
+if C_Timer and C_Timer.NewTicker then C_Timer.NewTicker(5, function() pcall(ExploreLive) end) end
 
 ------------------------------------------------------------
 -- Alle Quests und Speed Leveling gibt es nicht mehr als Tour: das macht jetzt der Tempo Regler.
@@ -521,6 +764,13 @@ function ns.LogCleanup()
 end
 
 local function Abandon(qid)
+  -- 1.5.00031 (A250): Forever hat SelectQuestLogEntry, SetAbandonQuest und AbandonQuest nur noch als C_QuestLog
+  if not GetQuestLogTitle and C_QuestLog and C_QuestLog.SetAbandonQuest and C_QuestLog.AbandonQuest then
+    if not (ns.QLogSelect and ns.QLogSelect(qid)) then return end
+    ns.Api.Prot("SetAbandonQuest", C_QuestLog.SetAbandonQuest)
+    ns.Api.Prot("AbandonQuest", C_QuestLog.AbandonQuest)
+    return true
+  end
   local n = (GetNumQuestLogEntries and GetNumQuestLogEntries()) or 0
   for i = 1, n do
     local _, _, _, isHeader, _, _, _, id = GetQuestLogTitle(i)
@@ -532,6 +782,9 @@ local function Abandon(qid)
     end
   end
 end
+
+-- 1.5.00121: fuer die Questlog voll Frage der Route (Optimizer, Knopf Ablehnen)
+ns.LogAbandonQuest = Abandon
 
 local clean
 -- 19.11: "Questlog aufräumen" (Hinweis, Warnung, Meine Route) oeffnet das Fenster mit Haken (ns.AutoLogCleanup)
@@ -672,8 +925,9 @@ local lastWarn, fullNow = -9999, false
 local lf = CreateFrame("Frame")
 ns.RegEv(lf, "QUEST_LOG_UPDATE")
 lf:SetScript("OnEvent", function()
-  if not GetNumQuestLogEntries then return end
-  local _, n = GetNumQuestLogEntries()
+  if not (GetNumQuestLogEntries or ns.QLogNum) then return end
+  local _, n
+  if ns.QLogNum then _, n = ns.QLogNum() else _, n = GetNumQuestLogEntries() end   -- 1.5.00031 (A250)
   n = ns.Plain and ns.Plain(n) or n
   if type(n) ~= "number" then return end
   local max = ns.LogMax()

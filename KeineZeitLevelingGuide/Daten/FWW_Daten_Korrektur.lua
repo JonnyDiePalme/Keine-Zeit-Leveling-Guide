@@ -19,6 +19,8 @@ FWW_DATEN_KORREKTUR = {
   stand = "2026-11-15 00:20 Daten 18",
   alle = {
     quest = {
+      -- 1.5.00079 (B 30.11., A439): Hexer Quest Der zerrissene Schleier (Venya Marthand, Todesend) nur fuer Untote (Volk 5). Orc Hexer fuhr bei L1,9 mit dem Zeppelin hin (Durotar 854057)
+      [1470] = { rassen = { 5 } },
       [10] = { vorquest_fehlt = { 82 } },
       [18] = { vorquest_fehlt = { 783 } },
       [22] = { dropper_nicht_fuers_level = { 345, 547 } },

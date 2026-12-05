@@ -654,6 +654,7 @@ local function FromTaxiMap()
   local contC = ns.MapWorld and (ns.MapWorld(cm, 0.5, 0.5)) or nil
   -- 1. Durchgang: welche Knoten unserer Daten sind auf der Flugkarte (per ID, sonst per Position)
   local daSet, idHit, posHit, gotPt, fern = {}, 0, 0, {}, {}
+  local jetztId, fernId = {}, {}   -- 1.5.00123 (A554/A559): Knoten erreichbar oder aktuell, und die DISTANT Knoten (npc -> id)
   for id, k in pairs(T.knoten) do
     if type(k) == "table" and (k[11] or 0) > 0 and ns.MapWorld then
       local c, wx, wy = ns.MapWorld(k[1], k[2], k[3])
@@ -678,8 +679,10 @@ local function FromTaxiMap()
           if kennt then
             if MarkKnown(k[11]) then n = n + 1 end
             Sicher(k[11])
+            jetztId[id] = true
           else
             fern[k[11]] = true
+            fernId[k[11]] = id
           end
         end
       end
@@ -714,6 +717,30 @@ local function FromTaxiMap()
     for npc in pairs(fern) do
       if db.knownFP[npc] and not echt[npc] then fernBleibt = fernBleibt + 1 end
     end
+  end
+  -- 1.5.00123 (A554 1 / A559, S 18:14: Navi plante ueber Silithus Burg Cenarius, den S nicht hat; Log "1 bekannte Flugpunkte nur
+  -- DISTANT, bleiben bekannt"): ein Flugpunkt, der auf der Karte DISTANT steht, obwohl ein direkter Nachbar im Flugnetz gerade
+  -- erreichbar oder aktuell ist, kann nicht bekannt sein (sonst waere er selbst erreichbar). Der fliegt raus, auch wenn er
+  -- einmal als echt galt. DISTANT ohne erreichbaren Nachbarn bleibt wie bisher (M64: bekannt, aber von hier keine Strecke).
+  local fernRaus = 0
+  if lesbar and vertrauen and db and db.knownFP and T.kanten then
+    for npc, fid in pairs(fernId) do
+      if db.knownFP[npc] then
+        local nachbar = false
+        for _, e in ipairs(T.kanten) do
+          if (e[1] == fid and jetztId[e[2]]) or (e[2] == fid and jetztId[e[1]]) then nachbar = true; break end
+        end
+        if nachbar then
+          db.knownFP[npc] = nil
+          if type(db.fpEcht) == "table" then db.fpEcht[npc] = nil end
+          if type(db.fpVermutet) == "table" then db.fpVermutet[npc] = nil end
+          fernRaus = fernRaus + 1
+          local k = T.knoten[fid]
+          Log("FLUG", ("Flugkarte: %s steht DISTANT neben einem erreichbaren Flugpunkt, also unbekannt, entfernt"):format(tostring(type(k) == "table" and (k[6] or k[5]) or npc)))
+        end
+      end
+    end
+    if fernRaus > 0 then fernBleibt = math.max(0, fernBleibt - fernRaus); raus = raus + fernRaus end
   end
   if fernBleibt > 0 then Log("FLUG", ("Flugkarte: %d bekannte Flugpunkte nur DISTANT, bleiben bekannt (nie loeschen)"):format(fernBleibt)) end
   if db and lesbar then db.fpKarteGesehen = true end
@@ -1166,8 +1193,27 @@ ns.RegEv(ef, "ZONE_CHANGED_NEW_AREA")
 ns.RegEv(ef, "PLAYER_UPDATE_RESTING")
 ns.RegEv(ef, "HEARTHSTONE_BOUND")
 pcall(ef.RegisterUnitEvent, ef, "UNIT_SPELLCAST_SUCCEEDED", "player")
+-- 1.5.00041r (A383, S 21:10): Horde Skyborne kennen am Start schon den Flugpunkt Donnerfels nach Orgrimmar. Einmal je Charakter
+-- als vermutlich bekannt eintragen (fpVermutet), die Flugkarte stellt es richtig, falls nicht
+local function SkyStartFP()
+  local db = ns.db
+  if not db or db.skyStartFP then return end
+  local _, race = UnitRace and UnitRace("player")
+  local fac = UnitFactionGroup and UnitFactionGroup("player")
+  if fac ~= "Horde" or not (race == "Skyborne" or race == "Windshaper") then return end
+  db.skyStartFP = true
+  if (UnitLevel and UnitLevel("player") or 1) > 20 then return end
+  db.fpVermutet = type(db.fpVermutet) == "table" and db.fpVermutet or {}
+  local n = 0
+  for _, npc in ipairs({ 2995, 3310 }) do   -- Tal (Donnerfels), Doras (Orgrimmar)
+    if MarkKnown(npc) then n = n + 1; db.fpVermutet[npc] = true end
+  end
+  if n > 0 then Bump() end
+  Log("FLUG", ("Skyborne Horde: Flugpunkte Donnerfels und Orgrimmar von Start an bekannt (%d neu)"):format(n))
+end
 ef:SetScript("OnEvent", function(_, e, a1, a2, a3)
   if e == "PLAYER_LOGIN" then
+    pcall(SkyStartFP)
     if ns.Ticker then ns.Ticker(1, function() pcall(LandCheck) end, true) end
     if C_Timer then C_Timer.After(12, function() pcall(FromGame) end) end
     -- 1.5a (F1, M64 Rest): einmal je Charakter sagen, dass das Addon Flugpunkte erst ueber die Flugkarte kennt, wenn es

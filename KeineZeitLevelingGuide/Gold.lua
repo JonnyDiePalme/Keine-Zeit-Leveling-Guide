@@ -4,6 +4,11 @@ local TR = ns.TR
 -- Gold Quests: Questgeber nach Gold pro Stunde abklappern.
 -- Gold pro Quest: gelernt (beim NPC gesehen oder abgegeben) oder nach Quest Level geschaetzt.
 
+-- 1.5.00005 (S 03:21, A040 2): Gold Quests sind aus dem Addon (Reiter seit 1.3z weg, jetzt auch Schalter, Knopf, Popup auf 60
+-- und /trgold). Ein alter Schalter db.goldMode wird beim Laden geloescht, eine gespeicherte Gold Route gilt als fertig.
+-- Vorher rechnete die Zusatz Route Gold Quests noch bis Level 60 (204 s im Log 00:38, S Level 54). true = wieder an.
+ns.GOLD_QUESTS = false
+
 local QUEST_MIN = 6      -- Minuten pro Quest fuer Ziele erledigen und zurueck
 local MAX_HOURS = 2      -- so lange wird die Route geplant
 
@@ -61,6 +66,7 @@ end
 -- Route berechnen: immer den naechsten Stopp mit dem meisten Gold pro Sekunde nehmen
 function ns.BuildGoldRoute(force)
   local db = ns.db
+  if not ns.GOLD_QUESTS then ns.goldRoute = nil; return end
   if not ns.qStarts then
     ns.goldRoute = nil
     ns.Print(TR"Gold Quests braucht Questie, die Quest Daten sind noch nicht geladen.")
@@ -151,6 +157,11 @@ end
 
 function ns.ToggleGold()
   local db = ns.db
+  if not ns.GOLD_QUESTS then
+    db.goldMode = nil
+    ns.Print(TR"Gold Quests gibt es nicht mehr. Gold findest du unter Gold, Mobs.")
+    return
+  end
   db.goldMode = not db.goldMode
   if db.goldMode and not ns.GoldAllowed() then
     ns.Print(TR"|cffff5050Achtung:|r Gold farmen geht erst ab Level 35. Die Route ist nur eine Vorschau.")
@@ -249,6 +260,17 @@ end
 function ns.InitGold()
   local db = ns.db
   db.questMoney = db.questMoney or {}
+  if not ns.GOLD_QUESTS and db.goldMode then
+    db.goldMode = nil
+    -- gespeicherte Gold Route als fertig markieren, dann geht es mit der normalen Route weiter (wie Gold Quests aus)
+    C_Timer.After(5, function()
+      if db.opt and (db.opt.gold or (db.opt.opts and db.opt.opts.gold)) and ns.AutoOpt then
+        db.opt.idx = #(db.opt.steps or {}) + 1
+        ns.AutoOpt(true)
+      end
+    end)
+    if ns.TestLog then ns.TestLog("ROUTE", "Gold Quests Schalter aus altem Stand geloescht (1.5.00005)") end
+  end
   ns.Ticker(1, Tick)
   SLASH_TAURENROUTEGOLD1 = "/trgold"
   SlashCmdList.TAURENROUTEGOLD = ns.ToggleGold
@@ -292,7 +314,7 @@ local gf = CreateFrame("Frame")
 ns.RegEv(gf, "PLAYER_LEVEL_UP")
 gf:SetScript("OnEvent", function(_, _, lvl)
   local max = (GetMaxPlayerLevel and GetMaxPlayerLevel()) or 60
-  if tonumber(lvl) ~= max or not ns.Confirm then return end
+  if tonumber(lvl) ~= max or not ns.Confirm or not ns.GOLD_QUESTS then return end
   C_Timer.After(4, function()
     ns.Confirm(TR"Level " .. max .. TR"! Quests geben jetzt Gold statt XP.\n\nAlle offenen Quests für Gold machen? Gold Quests plant sie nach Gold pro Stunde, Quests nah beieinander zusammen.",
       TR"Ja, Gold Quests", function()

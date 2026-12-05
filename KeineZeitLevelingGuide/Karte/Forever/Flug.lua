@@ -1,4 +1,4 @@
--- Flugdaten aus den Spieldaten fuer Forever Wegweiser (Forever, Build WOW-70938patch1.60.1_Retail, Werkzeug Stand 194, 2026-11-16 12:34)
+-- Flugdaten aus den Spieldaten fuer Forever Wegweiser (Forever, Build WOW-70959patch1.60.1_Retail, Werkzeug Stand 217, 2026-11-19 19:48)
 -- FWW_AUTO_TAXI.knoten[id] = { ui, x, y, fraktion, name_en, name_de, kontinent, welt_x, welt_y, bit, npc }
 --   npc = NPC Nummer des Flugmeisters (aus Questie, naechster Flugmeister bis 40 Yards, gleiche Karte bis 150), 0 wenn keiner
 --   id = TaxiNodes ID (gleich wie im Spiel), ui und x, y wie C_Map (0 bis 1), fraktion "A", "H" oder "AH",
@@ -75,7 +75,7 @@ FWW_AUTO_TAXI.forever = {
     [3203] = { 2548, 0.5961, 0.4506, "H", "Rog'mar, Riverglades", "Rog'mar, Flusslande", 0, -7923.7, -4783.0, 1, 0 },
     [3205] = { 1426, 0.1903, 0.1519, "A", "Tidegear Coast, Dun Morogh", "Gezeitengangküste, Dun Morogh", 0, -4375.7, 864.8, 3, 0 },
     [3242] = { 2482, 0.5510, 0.8255, "AH", "Tainted Foothills, Mount Hyjal", "Besudeltes Vorgebirge, Hyjal", 1, 4393.5, -2836.4, 36, 0 },
-    [3274] = { 2548, 0.7903, 0.5228, "H", "Powderfuse Port, Riverglades", "Hafen von Powderfuse, Flusslande", 0, -8157.2, -5724.7, 47, 0 },
+    [3274] = { 2548, 0.7903, 0.5228, "A", "Powderfuse Port, Riverglades", "Hafen von Powderfuse, Flusslande", 0, -8157.2, -5724.7, 47, 0 },
     [3275] = { 2548, 0.7680, 0.5299, "A", "Powderfuse Port, Riverglades", "Hafen von Powderfuse, Flusslande", 0, -8180.0, -5616.3, 50, 0 },
     [3276] = { 2548, 0.6059, 0.8157, "A", "Farholde Keep, Riverglades", "Burg Farholde, Flusslande", 0, -9104.1, -4830.5, 51, 0 },
   },

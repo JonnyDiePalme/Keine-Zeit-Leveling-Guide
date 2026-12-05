@@ -27,6 +27,42 @@ local function LogEntry(i)
   end
 end
 
+-- 1.5.00031 (A250 api_ok, Forever Build 71037): GetNumQuestLogEntries, GetQuestLogTitle, SelectQuestLogEntry, AbandonQuest gibt es
+-- im Forever Client nicht mehr. Gemeinsame Helfer fuer alle Dateien (Hints, Popups, Tours, Party), sonst lieferten sie still 0
+function ns.QLogNum()
+  local a, b = NumEntries()
+  local P = ns.Plain or function(v) return v end
+  return tonumber(P(a)) or 0, tonumber(P(b)) or 0
+end
+function ns.QLogIdAt(i)
+  if GetQuestLogTitle then
+    local _, _, _, isHeader, _, _, _, id = GetQuestLogTitle(i)
+    return id, isHeader
+  end
+  if C_QuestLog and C_QuestLog.GetInfo then
+    local info = C_QuestLog.GetInfo(i)
+    if info then return info.questID, info.isHeader end
+  end
+end
+-- Quest im Log fuer Teilen oder Abbrechen waehlen: alte API (Index) oder neue (Quest ID)
+function ns.QLogSelect(qid)
+  if SelectQuestLogEntry and GetQuestLogTitle then
+    local n = ns.QLogNum()
+    for i = 1, n do
+      local id, h = ns.QLogIdAt(i)
+      if not h and id == qid then SelectQuestLogEntry(i); return true end
+    end
+    return false
+  end
+  if C_QuestLog and C_QuestLog.SetSelectedQuest then
+    if C_QuestLog.GetLogIndexForQuestID and not C_QuestLog.GetLogIndexForQuestID(qid) then return false end
+    C_QuestLog.SetSelectedQuest(qid)
+    return true
+  end
+  return false
+end
+function ns.QLogCanSelect() return (SelectQuestLogEntry and GetQuestLogTitle) or (C_QuestLog and C_QuestLog.SetSelectedQuest) and true or false end
+
 local function Enabled()
   return ns.db and ns.db.autoQuest and not IsShiftKeyDown()
 end
@@ -677,6 +713,9 @@ function ns.QuestCheck()
       total = total + 1
       local lvl = q.level or L
       local label = ("[%d] %s"):format(lvl, q.title)
+      -- 1.5.00031 (A258 V8): warum die Quest nicht in der Route ist, als kurzer Satz dahinter
+      local wy = q.id and not q.done and ns.optWhyQ and ns.optWhyQ[q.id]
+      if wy then label = label .. " |cff9d9d9d(" .. wy .. ")|r" end
       if q.failed then
         table.insert(groups.failed, label)
       elseif q.done then

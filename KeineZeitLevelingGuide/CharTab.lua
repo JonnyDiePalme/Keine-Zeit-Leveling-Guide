@@ -165,6 +165,35 @@ local function RowButton(parent, text, w, h)
 end
 
 local function MakeBar(parent) return T.Bar(parent, 14) end
+
+-- 1.5.00024 (A162 4, S 18:04): Zeilen wie auf der Dungeon Seite (zwei Zeilen, Name oben, grau darunter, duenner Balken unten)
+local function ListRow(parent, w)
+  local b = RowButton(parent, "", w, 40)
+  if b.fs then
+    b.fs:ClearAllPoints(); b.fs:SetPoint("LEFT", 8, 2); b.fs:SetPoint("RIGHT", -6, 2)
+    b.fs:SetJustifyH("LEFT"); b.fs:SetWordWrap(true); if b.fs.SetJustifyV then b.fs:SetJustifyV("MIDDLE") end
+  end
+  b.barBg = b:CreateTexture(nil, "ARTWORK")
+  b.barBg:SetPoint("BOTTOMLEFT", 8, 3); b.barBg:SetPoint("BOTTOMRIGHT", -8, 3); b.barBg:SetHeight(3)
+  b.barBg:SetColorTexture(1, 1, 1, 0.08)
+  b.bar = b:CreateTexture(nil, "OVERLAY")
+  b.bar:SetPoint("BOTTOMLEFT", b.barBg, "BOTTOMLEFT", 0, 0); b.bar:SetHeight(3)
+  b.bg2 = b:CreateTexture(nil, "BACKGROUND", nil, 2)
+  b.bg2:SetPoint("TOPLEFT", 1, -1); b.bg2:SetPoint("BOTTOMRIGHT", -1, 1)
+  b.bg2:Hide()
+  -- fr nil: kein Balken. voll: gruen, sonst gelb nach gruen
+  function b.SetBar(fr, voll)
+    if not fr then b.bar:Hide(); b.barBg:Hide(); return end
+    fr = math.max(0, math.min(1, fr))
+    local bw = (b.barBg:GetWidth() or 0) > 0 and b.barBg:GetWidth() or (w - 16)
+    b.bar:SetWidth(math.max(1, bw * fr))
+    if voll then b.bar:SetColorTexture(0.3, 0.9, 0.3, 0.9) else b.bar:SetColorTexture(1 - 0.7 * fr, 0.82 + 0.08 * fr, 0.1 + 0.2 * fr, 0.9) end
+    b.bar:Show(); b.barBg:Show()
+  end
+  function b.SetDone(on) if on then b.bg2:SetColorTexture(0.15, 0.55, 0.15, 0.30); b.bg2:Show() else b.bg2:Hide() end end
+  return b
+end
+local LCOL = { done = "|cff7dff7d", aktiv = "|cff7fd4ff", grau = "|cff8c8c8c", sel = "|cffffd100" }
 local function MakeTile(parent) return T.Tile(parent) end
 
 -- einfaches Balkendiagramm
@@ -433,7 +462,7 @@ local function GoldTabLines()
   local L = UnitLevel("player") or 1
   return {
     Section(TR"Gold kommt ab Level 35"),
-    TR"Dann siehst du hier Gold pro Stunde, die besten Grind Spots mit Auktionshaus Preisen und die Gold Quests.",
+    TR"Dann siehst du hier Gold pro Stunde und die besten Grind Spots mit Auktionshaus Preisen.",
     TR"Bis dahin lohnt sich Leveln mehr.",
     "",
     (TR"|cff9d9d9dNoch %d Level.|r"):format(math.max(0, (ns.GOLD_LEVEL or 35) - L)),
@@ -814,6 +843,15 @@ local function BuildFunctions(parent, sfName, only, easyOnly)
   -- 20.3d (S f72 A, Na Nachtrag 06:50/09:15): Portale der Gruppe, Standard an
   Toggle(TR"Portale der Gruppe nutzen?", function() return db.partyPorts ~= false end, function() db.partyPorts = (db.partyPorts == false) end,
     TR"Ja: Mitspieler mit dem Addon teilen ihre Portale. Ist ein Magier mit Portal in der Nähe, plant das Navi es als Abkürzung. Dein Addon schickt ihnen dafür auch deine Portale.")
+  -- 1.5.00103 (A509 9, S 03.12. 01:06): Schalter feste Startroute (Standard an). Aus: von Anfang an der Planer, eine laufende
+  -- feste Route endet sofort. Nur Log Zeile, kein Chat
+  Toggle(TR"Feste Startroute für neue Charaktere?", function() return not db.festAus end, function()
+    if db.festAus then db.festAus = nil else
+      db.festAus = true
+      if ns.ABSPIEL then ns.ABSPIEL = nil; if ns.AutoOpt then pcall(ns.AutoOpt, true) end end
+    end
+    if ns.TestLog then ns.TestLog("EINSTELLUNG", "feste Startroute " .. (db.festAus and "aus" or "an") .. " (Einstellungen)") end end,
+    TR"Ja (Standard): ein neuer Charakter läuft im Startgebiet eine fest getestete Reihenfolge bis zum ersten Gasthaus, danach rechnet der Planer wie immer. Nein: von Anfang an der Planer.")
   -- 1.0 (K 23:17): Test Log ist Standard aus, hier ein und aus (nur mit dem Log Addon)
   if ns.TestLogAvailable and ns.TestLogAvailable() and ns.TestLogCmd then
     Toggle(TR"Test Log schreiben (für Fehler Meldungen)?", function() return ns.TestLogActive() end, function()
@@ -1026,6 +1064,9 @@ local function BuildFunctions(parent, sfName, only, easyOnly)
   Toggle(TR"Tipps zu Lehrer, Händler, Ruhestein?", function() return db.svcHints ~= false end, function() ns.ToggleSvcHints() end)
   Toggle(TR"Fenster mit neuen Zaubern alle 2 Level?", function() return db.trainerPopup ~= false end, function() db.trainerPopup = (db.trainerPopup == false) end,
     TR"Bei jedem geraden Level, wenn beim Lehrer etwas wartet: ein Fenster mit Lehrer, Ort und Zaubern.")
+  -- 1.5.00023 Vorschlag: Erinnerung Lagerzelt (ZeltErinnerung.lua)
+  Toggle(TR"An Lagerzelt und Schlafsack erinnern?", function() return db.zeltErinnerung ~= false end, function() db.zeltErinnerung = (db.zeltErinnerung == false) end,
+    TR"Lederer: wenn der Zelt Bonus aus ist. Sonst mit Schlafsack in der Tasche alle 1 Std 45 Min. Kurzer Hinweis oben im Bild, nicht im Kampf.")
   Toggle(TR"Knöpfe für Quest Items?", function() return db.questItems end, function() ns.ToggleQuestItems() end)
   Toggle(TR"Questitems in Taschen markieren?", function() return db.markBags ~= false end, function()
     db.markBags = (db.markBags == false); if ns.MarkBags then ns.MarkBags() end end)
@@ -1038,7 +1079,9 @@ local function BuildFunctions(parent, sfName, only, easyOnly)
     TR"Bei der Abgabe wird die Belohnung markiert, die für dich am besten ist.")
   Toggle(TR"Feiertag Quests einplanen?", function() return db.eventQuests end, function() db.eventQuests = not db.eventQuests; if ns.AutoOptSoon then ns.AutoOptSoon() end end,
     TR"Quests von Festen wie Schlotternächte. Nein: die Route lässt sie weg, auch wenn das Fest läuft.")
-  Toggle(TR"Einkaufsliste in Städten?", function() return db.shopHint ~= false end, function() db.shopHint = (db.shopHint == false) end)
+  -- 1.5.00027 (A189 1): Kauf Hinweis (Material fuer Quests am Auktionshaus) Standard aus
+  Toggle(TR"Kauf Hinweis für Quest Material (am Auktionshaus)?", function() return db.shopHint == true end, function() db.shopHint = not (db.shopHint == true) end,
+    TR"Zeigt am Auktionshaus, was du für eine Quest bald kaufen musst, mit Knopf Auslassen. Standard aus.")
   Toggle(TR"Hinweis zur Waffenfertigkeit?", function() return db.weaponHint ~= false end, function() db.weaponHint = (db.weaponHint == false) end)
   EndRow()
 
@@ -1108,7 +1151,10 @@ local function BuildFunctions(parent, sfName, only, easyOnly)
   EndRow()
 
   Header(TR"Gold")
-  Toggle(TR"Gold Quests an?", function() return db.goldMode end, function() ns.ToggleGold() end, TR"Im Modus Geführt ab Level 35, im Modus Alles frei sofort.")
+  -- 1.5.00005 (S 03:21 "Gold Quests haben wir doch rausgeworfen"): Schalter Gold Quests raus, nur noch Gold Mobs (ns.GOLD_QUESTS)
+  if ns.GOLD_QUESTS then
+    Toggle(TR"Gold Quests an?", function() return db.goldMode end, function() ns.ToggleGold() end, TR"Im Modus Geführt ab Level 35, im Modus Alles frei sofort.")
+  end
   Toggle(TR"Preise aus dem Auktionshaus nutzen?", function() return db.farmAH ~= false end, function() db.farmAH = (db.farmAH == false) end, TR"Mit TSM oder Auktionator.")
   EndRow()
 
@@ -1372,7 +1418,7 @@ local function Build()
       { TR"Bücher Route", TR"Auswahl", "books", function() if ns.TourBooks then ns.TourBooks(true) end end },
       { TR"Flugpunkte Tour", TR"fehlende", "flights", function() if ns.TourFlights then ns.TourFlights() end end },
       { TR"Entdecken Tour", TR"Gebiete", "explore", function() if ns.TourExplore then ns.TourExplore() end end },
-      { TR"Ausrüstung", TR"Quests", "gear", function() if ns.ShowBig then ns.ShowBig("gear") end end },
+      ns.GEAR_REITER == true and { TR"Ausrüstung", TR"Quests", "gear", function() if ns.ShowBig then ns.ShowBig("gear") end end } or false,
       { TR"Stunden Budget", TR"Zeit", "budget", function() if ns.ShowBudget then ns.ShowBudget() end end },
       { TR"Tempo", TR"Regler", nil, function()
         -- der Reiter Planen kommt bei Geführt erst ab Level 13, vorher steht der Regler in den Einstellungen (Tempo)
@@ -1384,6 +1430,7 @@ local function Build()
       end },
       { TR"Gold", TR"Mobs", "farm", function() if ns.ShowBig then ns.ShowBig("farm") end end },
     }
+    for i = #FUNCS, 1, -1 do if FUNCS[i] == false then table.remove(FUNCS, i) end end
     for i, fx in ipairs(FUNCS) do
       local c = T.Card(funcGrid, 200, 34)
       c.title:ClearAllPoints(); c.title:SetPoint("LEFT", 10, 0); c.title:SetPoint("RIGHT", -70, 0)
@@ -2085,11 +2132,12 @@ local function BuildBig()
   local NAV = {
     { "#", TR"Start" }, { "overview", TR"Übersicht" }, { "weg", TR"Mein Weg" }, { "perf", TR"Statistik", "perf" },
     { "#", TR"Route" }, { "opt", TR"Meine Route" },
-    { "#", TR"Ziele" }, { "dungeons", TR"Dungeons", "dungeons" }, { "gear", TR"Ausrüstung", "gear" }, { "rep", TR"Ruf", "rep" }, { "books", TR"Bücher", "books" },
+    { "#", TR"Ziele" }, { "dungeons", TR"Dungeons", "dungeons" }, ns.GEAR_REITER == true and { "gear", TR"Ausrüstung", "gear" } or false, { "rep", TR"Ruf", "rep" }, { "books", TR"Bücher", "books" },
     { "#", TR"Sonstiges" }, { "set", TR"Einstellungen" }, { "help", TR"Hilfe" },
     { "-" },
     { "#", TR"Farmen" }, { "berufe", TR"Berufe", "berufe" }, { "gold", TR"Gold", "farm" },
   }
+  for i = #NAV, 1, -1 do if NAV[i] == false then table.remove(NAV, i) end end
   ns.BIG_NAV = NAV
   local function NavButton(key, text)
     local b = big.nav[key]
@@ -2506,6 +2554,11 @@ local function BuildBig()
     grid:SetSize(600, 10)
     sf:SetScrollChild(grid)
     pg.cards = {}
+    -- 1.5.00009 (M91, S 19:36): Reiter "Alle Quests" wie OneForAll (DungeonAlle.lua), Schalter ns.DUNGEON_SEITE2
+    if key == "dungeons" and (ns.DUNGEON_SEITE2 or ns.DUNG_ALLE) and ns.DungeonAlleBuild then
+      table.insert(FILTER, { "alle", TR"Alle Quests" })
+      pg.alle = ns.DungeonAlleBuild(gal, { Row = RowButton, Btn = FlatButton, Text = ScrollText, Box = Box, Section = Section, Skin = SkinScroll })
+    end
 
     local function Card(i)
       local c = pg.cards[i]
@@ -2598,7 +2651,10 @@ local function BuildBig()
     end)
     pg.follow, pg.toEntry = follow, toEntry
     -- Reiter unter dem Bild
+    -- 1.5.00020 (A122 A123): neue Quest Seite (Liste links, Detail rechts) und Reiter Schluessel, Schalter ns.DUNG_NEU (Standard an)
+    local neu = key == "dungeons" and ns.DUNG_NEU ~= false and ns.DungeonAlleBuild
     local TABS = { { "quests", TR"Quests" }, { "route", TR"Route" }, { "info", "Info" } }
+    if neu then table.insert(TABS, 2, { "keys", TR"Schlüssel" }) end
     pg.tabs = {}
     for i, tb in ipairs(TABS) do
       local b = FlatButton(det, tb[2], 110, 24)
@@ -2783,8 +2839,29 @@ local function BuildBig()
       local d = sel
       if not d then return end
       local qt = pg.tab == "quests"
-      ql:SetShown(qt); qr:SetShown(qt); wide:SetShown(not qt)
-      if qt then
+      if neu and not pg.neu then
+        pg.neu = ns.DungeonAlleBuild(det, { Row = RowButton, Btn = FlatButton, Text = ScrollText, Box = Box, Section = Section, Skin = SkinScroll },
+          { suffix = key .. "Neu", anchor = ban, y = -40 })
+      end
+      local nt = neu and (qt or pg.tab == "keys")
+      if pg.neu then pg.neu:SetShown(nt) end
+      ql:SetShown(qt and not nt); qr:SetShown(qt and not nt); wide:SetShown(not qt and not nt)
+      if nt then
+        if qt then
+          pg.neu.Fill(d)
+        else
+          -- Schluessel und Zugang: Reihe aus ns.ATTUNE in Reihenfolge
+          local a = ns.ATTUNE and ns.ATTUNE[d.key]
+          local chain = ns.AttuneChain and ns.AttuneChain(d)
+          if a and chain then
+            local done, total = ns.AttuneProgress(d)
+            local hast = done >= total and TR"|cff40ff40Hast du: ja|r" or (TR"|cffff5050Hast du: nein|r  |cff9d9d9d%d von %d|r"):format(done, total)
+            pg.neu.Fill(d, chain, true, (TR"%s%s   %s"):format(a.what or "?", a.need and "" or TR" |cff9d9d9d(Abkürzung)|r", hast), true)
+          else
+            pg.neu.Fill(d, {}, true, nil, false, TR"Für diesen Dungeon brauchst du keinen Schlüssel und keinen Zugang.")
+          end
+        end
+      elseif qt then
         local shown, i, first = {}, 0, nil
         local y, hn = 0, 0
         -- Ueberschrift im Quest Verzeichnis (Zugang oder Weitere Quests)
@@ -2927,7 +3004,7 @@ local function BuildBig()
       if ns.CoachLater then
         ns.CoachLater("journal_page", function()
           return {
-            { target = pg.tabs[1], side = "BOTTOM", title = TR"Reiter", text = TR"Quests: alle Quests mit Kette. Route: der beste Weg, erst alles holen, dann rein. Info: was dir noch fehlt." },
+            { target = pg.tabs[1], side = "BOTTOM", title = TR"Reiter", text = neu and TR"Quests: links die Liste, rechts alles zur Quest mit Karte Knöpfen. Schlüssel: Zugang und Abkürzungen. Route: der beste Weg, erst alles holen, dann rein. Info: was dir noch fehlt." or TR"Quests: alle Quests mit Kette. Route: der beste Weg, erst alles holen, dann rein. Info: was dir noch fehlt." },
             { target = follow, side = "LEFT", title = TR"Route folgen", text = TR"Der Pfeil führt dich zu allen Questgebern, mit Vorquests, danach zum Eingang." },
             { target = split, side = "LEFT", title = TR"In Gruppe aufteilen", text = TR"Jeder in der Gruppe holt einen Teil der Quests, danach teilt ihr sie. Spart viel Laufen." .. TR" Aufteilen kann nur der Gruppenleiter." },
           }
@@ -2945,7 +3022,8 @@ local function BuildBig()
         local zone = d.entrance and ns.ZoneName(d.entrance[1]) or ""
         pg.banSub:SetText((TR"Level %d bis %d%s"):format(d.min, d.max, zone ~= "" and ("   |cff9d9d9d" .. zone .. "|r") or ""))
         local done, total, open, need = ns.DungeonCounts(d)
-        if total == 0 then pg.sum:SetText(TR"Keine Quests für dich")
+        if total == 0 and d.vorOrt then pg.sum:SetText("|cffbfbfbf" .. d.vorOrt .. "|r")
+        elseif total == 0 then pg.sum:SetText(TR"Keine Quests für dich")
         elseif open == 0 then pg.sum:SetText(TR"|cff40ff40Alle " .. total .. TR" Quests erledigt|r")
         elseif L >= need then pg.sum:SetText((TR"|cff40ff40%d offene Quests, alle annehmbar|r   %d von %d erledigt"):format(open, done, total))
         else pg.sum:SetText((TR"|cffff5050%d offene Quests, alle annehmbar ab Level %d|r   %d von %d erledigt"):format(open, need, done, total)) end
@@ -2953,15 +3031,36 @@ local function BuildBig()
         pg.ShowTab()
         return
       end
+      -- 1.5.00026 (A186, S 20:14): Raids und Schlachtfelder gibt es in Forever noch nicht. Reiter bleibt sichtbar, aber grau,
+      -- mit Hinweis. Kommen sie dazu: ns.FOREVER_RAIDS / ns.FOREVER_BG = true und Eintraege in ns.FOREVER_RAID_DATEN
+      -- (Dungeons.lua, nur Tabelle: key, name, min, max, map, x, y, ruf, schluessel)
+      if (key == "raids" and ns.FOREVER_RAIDS ~= true) or (key == "pvp" and ns.FOREVER_BG ~= true) then
+        pg.sortTabs:Hide(); sf:Hide(); if pg.alle then pg.alle:Hide() end
+        gs:SetText(key == "raids" and TR"|cff8c8c8cIn Forever gibt es noch keine Raids. Der Reiter kommt mit der ersten Raid Phase.|r"
+          or TR"|cff8c8c8cIn Forever gibt es noch keine Schlachtfelder. Der Reiter kommt, sobald es welche gibt.|r")
+        return
+      end
+      pg.sortTabs:Show(); sf:Show()
       pg.sortTabs.Set(FILTER, pg.sort or "level")
       pg.sortTabs:SetWidth(math.max(200, pg.sortTabs.width or 300))
+      if pg.alle then
+        sf:SetShown(pg.sort ~= "alle"); pg.alle:SetShown(pg.sort == "alle")
+        if pg.sort == "alle" then
+          local okA, n = pcall(pg.alle.Fill)
+          if not okA and ns.TestLog then ns.TestLog("FEHLER", "Dungeon Alle Quests: " .. tostring(n)) end
+          gs:SetText(okA and (TR"Alle Dungeon Quests (%d), offene zuerst. Klick zeigt Geber, Abgabe und die Reihe."):format(n or 0) or SUB)
+          return
+        end
+      end
       local rows, fin = {}, {}
       for _, d in ipairs(ListFn() or {}) do
         local done, total, open, need = ns.DungeonCounts(d)
         local r = { d = d, done = done, total = total, open = open, need = need, fin = total > 0 and open == 0 }
         local relevant = L >= d.min - 3 and L <= d.max + 2
         -- Dungeons und Raids ohne eine Quest fuer dich (zb andere Fraktion) fallen weg, Schlachtfelder bleiben
-        local hide = total == 0 and key ~= "pvp"
+        -- 1.5.00026 (A186): Forever Dungeons ohne Quests in den Daten (Versunkene Stadt, Krol'dok, Schwarzschlund, Terrasse) bleiben
+        -- sichtbar, die Karte sagt "Quests vor Ort"
+        local hide = total == 0 and key ~= "pvp" and not (d.vorOrt or d.dk)
         if not hide and (pg.sort ~= "mine" or relevant) then table.insert(r.fin and fin or rows, r) end
       end
       local function By(a, b)
@@ -3593,20 +3692,23 @@ local function BuildBig()
         local r = pg.rows[i]
         if not r then
           r = {}
-          r.b = RowButton(child, "", 318, 22)
-          r.b:SetPoint("TOPLEFT", 0, -(i - 1) * 24)
-          r.b.fs:ClearAllPoints(); r.b.fs:SetPoint("LEFT", 6, 0); r.b.fs:SetPoint("RIGHT", -4, 0); r.b.fs:SetJustifyH("LEFT")
+          r.b = ListRow(child, 318)
+          r.b:SetPoint("TOPLEFT", 0, -(i - 1) * 42)
           pg.rows[i] = r
         end
         local done = ns.BookDone(b.id)
-        local col = done and "|cff40ff40" or ((b.side and b.side ~= side) and "|cff7d7d7d" or (b.dungeon and "|cffff5050" or ((b.tier or 1) > L and "|cffff9030" or "|cffffffff")))
-        r.b:SetText(("%s%s%s|r  |cff9d9d9d%s|r"):format(bookSel == b and "|cffffd100" or col, done and "|TInterface\\RaidFrame\\ReadyCheck-Ready:12:12|t " or "", b.name, ns.ZoneName and ns.ZoneName(b.map) or "?"))
-        -- 20.2 (Log 14:36: Bücher 10 Texte abgeschnitten): lange Buchnamen und Zonen passend kuerzen
-        if ns.FitText and r.b.fs then ns.FitText(r.b.fs, r.b.fs:GetText() or "") end
+        -- 1.5.00024 (A162 4): wie Dungeon Seite. Gruen gesammelt, hellblau jetzt machbar, grau andere Seite oder Level fehlt,
+        -- Dungeon Buecher rot. Zweite Zeile: Zone, Stufe, Dungeon
+        local other = b.side and b.side ~= side
+        local col = done and LCOL.done or (other and LCOL.grau or (b.dungeon and "|cffff6060" or ((b.tier or 1) > L and LCOL.grau or LCOL.aktiv)))
+        local meta = (ns.ZoneName and ns.ZoneName(b.map) or "?") .. ((b.tier or 1) > 1 and (TR" | ab Level %d"):format(b.tier) or "")
+          .. (b.dungeon and TR" | Dungeon" or "") .. (other and TR" | andere Fraktion" or "") .. (done and TR" | gesammelt" or "")
+        r.b:SetText(("%s%s|r\n|cffbfbfbf%s|r"):format(bookSel == b and LCOL.sel or col, b.name, meta))
+        r.b.SetBar(nil); r.b.SetDone(done)
         r.b:SetScript("OnClick", function() bookSel = b; pg.Fill() end)
         r.b:Show()
       end
-      child:SetHeight(#list * 24 + 10)
+      child:SetHeight(#list * 42 + 10)
       PrioText()
       pg.text.Set(ns.BookLines(bookSel))
     end
@@ -4045,13 +4147,31 @@ local function BuildBig()
       end
       if pg.WLabel then pg.WLabel() end
       local L = UnitLevel("player")
+      -- 1.5.00020 (M15, S teils ok): Dungeon Quests unten mit eigener Ueberschrift, Zahl dazu
+      local gy, nD, dShown = 0, 0, false
+      for _, q in ipairs(list) do if q.dungeon then nD = nD + 1 end end
+      if not pg.dHead then
+        pg.dHead = child:CreateFontString(nil, "OVERLAY", ns.FontName("GameFontNormal"))
+        pg.dHead:SetJustifyH("LEFT")
+        pg.dLine = child:CreateTexture(nil, "ARTWORK")
+        pg.dLine:SetHeight(1); pg.dLine:SetColorTexture(1, 0.31, 0.31, 0.5)
+      end
+      pg.dHead:Hide(); pg.dLine:Hide()
       for i, q in ipairs(list) do
+        if q.dungeon and nD > 0 and not dShown then
+          dShown = true
+          gy = gy + 6
+          pg.dHead:ClearAllPoints(); pg.dHead:SetPoint("TOPLEFT", 4, -gy)
+          pg.dHead:SetText((TR"|cffff5050Dungeon Quests (%d)|r  |cff9d9d9dnur mit Gruppe, Seite Dungeons|r"):format(nD))
+          pg.dLine:ClearAllPoints(); pg.dLine:SetPoint("TOPLEFT", 2, -(gy + 17)); pg.dLine:SetWidth(284)
+          pg.dHead:Show(); pg.dLine:Show()
+          gy = gy + 22
+        end
         local r = pg.rows[i]
         if not r then
           r = {}
           r.cb = T.CheckButton(child)
           r.cb:SetSize(22, 22)
-          r.cb:SetPoint("TOPLEFT", 0, -(i - 1) * 24)
           r.b = RowButton(child, "", 264, 22)
           r.b:SetPoint("LEFT", r.cb, "RIGHT", 2, 0)
           r.b.fs:ClearAllPoints(); r.b.fs:SetPoint("LEFT", 6, 0); r.b.fs:SetPoint("RIGHT", -4, 0); r.b.fs:SetJustifyH("LEFT")
@@ -4066,6 +4186,8 @@ local function BuildBig()
           r.b:HookScript("OnLeave", function() GameTooltip:Hide() end)
           pg.rows[i] = r
         end
+        r.cb:ClearAllPoints(); r.cb:SetPoint("TOPLEFT", 0, -gy)
+        gy = gy + 24
         local col = q.dungeon and "|cffff5050" or (q.rl > L and "|cffff9030" or "|cff40ff40")
         r.cb:SetChecked(not ns.GearSkipped(q.id))
         r.cb:SetScript("OnClick", function() ns.GearToggle(q.id); pg.Fill() end)
@@ -4076,7 +4198,7 @@ local function BuildBig()
         r.cb:Show(); r.b:Show()
       end
       for i = #list + 1, #pg.rows do pg.rows[i].cb:Hide(); pg.rows[i].b:Hide() end
-      child:SetHeight(#list * 24 + 10)
+      child:SetHeight(gy + 10)
       if #list == 0 and not (ns.GearBusy and ns.GearBusy()) then
         for _, r in ipairs(pg.items) do r:Hide() end
         pg.text.Set({ (pg.FActive and pg.FActive() and TR"Mit diesem Filter gibt es keine Quest. Im Filter auf keine klicken zeigt wieder alles.")
@@ -4098,7 +4220,7 @@ local function BuildBig()
   do
     local pg = Page("rep")
     local lb = Box(pg, TR"Fraktionen")
-    lb:SetPoint("TOPLEFT"); lb:SetPoint("BOTTOMLEFT"); lb:SetWidth(260)
+    lb:SetPoint("TOPLEFT"); lb:SetPoint("BOTTOMLEFT"); lb:SetWidth(320)
     -- Sortieren: nach Ruf (hoechster Stand oben) oder nach Name
     pg.sort = "rep"
     pg.sortTabs = T.TabBar(lb, 22)
@@ -4108,7 +4230,7 @@ local function BuildBig()
     sf:SetPoint("TOPLEFT", 6, -48); sf:SetPoint("BOTTOMRIGHT", -26, 6)
     SkinScroll(sf)
     local child = CreateFrame("Frame", nil, sf)
-    child:SetSize(220, 10)
+    child:SetSize(284, 10)
     sf:SetScrollChild(child)
     pg.btns = {}
     local rb = Box(pg)
@@ -4173,24 +4295,29 @@ local function BuildBig()
       for i, f in ipairs(rows) do
         local b = pg.btns[i]
         if not b then
-          b = RowButton(child, "", 216, 22)
-          b.fs:ClearAllPoints(); b.fs:SetPoint("LEFT", 6, 0)
+          b = ListRow(child, 282)
           pg.btns[i] = b
         end
-        b:ClearAllPoints(); b:SetPoint("TOPLEFT", 0, -(i - 1) * 24)
+        b:ClearAllPoints(); b:SetPoint("TOPLEFT", 0, -(i - 1) * 42)
         b:Show()
         local info = ns.FactionInfo and ns.FactionInfo(f.id)
+        -- Balken: Stand innerhalb der jetzigen Stufe (Freundlich 1200 von 6000 ...), fertig = voll gruen
+        local fr
+        if info and info.max and info.min and info.max > info.min then fr = ((info.value or info.min) - info.min) / (info.max - info.min) end
         if i > nOpen then
-          b:SetText((TR"|cff40ff40%s%s  %s, fertig|r"):format(pg.sel == f and "> " or "", f.name, info and info.standingName or "?"))
+          b:SetText((TR"%s%s|r\n|cffbfbfbf%s | fertig|r"):format(pg.sel == f and LCOL.sel or LCOL.done, f.name, info and info.standingName or "?"))
+          b.SetBar(1, true); b.SetDone(true)
         else
-          b:SetText(("%s%s|r  |cff9d9d9d%s, %d%s|r"):format(pg.sel == f and "|cffffd100" or "|cffffffff", f.name,
-            info and info.standingName or TR"unbekannt", f.now, f.kill and TR", Mobs" or ""))
+          local col = pg.sel == f and LCOL.sel or ((f.now or 0) > 0 and LCOL.aktiv or LCOL.grau)
+          b:SetText((TR"%s%s|r\n|cffbfbfbf%s | %d Quests jetzt%s|r"):format(col, f.name,
+            info and info.standingName or TR"unbekannt", f.now or 0, f.kill and TR" | Mobs" or ""))
+          b.SetBar(fr, false); b.SetDone(false)
         end
         b:SetScript("OnClick", function() pg.sel = f; pg.text.Set(ns.FactionLines(f)); pg.Fill() end)
         b:Show()
       end
       for k = #rows + 1, #pg.btns do pg.btns[k]:Hide() end
-      child:SetHeight(#rows * 24 + 10)
+      child:SetHeight(#rows * 42 + 10)
       if not pg.sel then pg.text.Set({ TR"Links eine Fraktion anklicken. Die Zahl hinten sind die Quests mit Ruf, die du jetzt annehmen kannst." }) end
     end
   end
@@ -5163,6 +5290,7 @@ end
 ------------------------------------------------------------
 local profPlanWin
 -- Einstellungen fuer Route planen, fehlende Werte einzeln mit Standard fuellen
+-- 1.5.00024 (A162 1, S 18:04): Reiter Ausruestung nicht mehr zeigen. Code bleibt (Belohnungs Planung A161). An: ns.GEAR_REITER = true
 local PROF_PLAN_STD = { mode = "time", amount = 20, minutes = 30, avoidElite = true, avoidDanger = true, fishMode = "open" }
 function ns.ProfPlanSettings()
   local db = ns.db
@@ -6102,7 +6230,16 @@ local function BuildBerufe(pg)
       if not curItem then for _, it in ipairs(items) do if ns.ProfCan(it) then curItem = it.id end end end
       curItem = curItem or (items[1] and items[1].id)
     end
-    for i, it in ipairs(items) do
+    -- 1.5.00031 (A252, S 16:41): Erz mit mehreren Vorkommen: Klick auf den Namen klappt die Vorkommen auf, jedes mit eigenem
+    -- Haken und Skill. Haupt Haken = alle an oder aus, halb hell wenn nur ein Teil an ist
+    pg.varOpen = pg.varOpen or {}
+    local list, shareOf = {}, {}
+    for _, it in ipairs(items) do
+      list[#list + 1] = { it = it }
+      if it.var and pg.varOpen[it.id] then for _, v in ipairs(it.var) do list[#list + 1] = { it = it, v = v } end end
+    end
+    for i, e in ipairs(list) do
+      local it, ev = e.it, e.v
       local rw = pg.rows[i]
       if not rw then
         rw = CreateFrame("Button", nil, child)
@@ -6118,16 +6255,24 @@ local function BuildBerufe(pg)
         pg.rows[i] = rw
       end
       rw:ClearAllPoints(); rw:SetPoint("TOPLEFT", child, "TOPLEFT", 0, -(i - 1) * 25); rw:SetPoint("RIGHT", child, "RIGHT", 0, 0)
-      local can, miss, none = ns.ProfCan(it)
+      rw.cb:ClearAllPoints(); rw.cb:SetPoint("LEFT", ev and 22 or 0, 0)
+      local vit = ev and { id = it.id, prof = it.prof, skill = ev.skill } or it
+      local can, miss, none = ns.ProfCan(vit)
       -- 20.4b2 / 1.3v (P104): Sache ohne gemeinsames Gebiet mit allen angehakten: grau, Haken gesperrt, Tooltip sagt warum
       -- 1.3zv (P126, S 23:36 "kupfererz etc ich kann nichts anklicken", zum 5. Mal): hier stand "false" als Startwert. Ohne
       -- einen Haken wird ProfItemShares gar nicht gefragt, darum galt JEDE Zeile als "passt nicht" (noShare): Haken gesperrt,
       -- Klick ohne Wirkung. Startwert jetzt nil (= unbekannt, nicht gesperrt)
       local shares, clash = nil, nil
-      if ns.ProfSelCount() > 0 and not sel.items[it.id] then shares, clash = ProfItemShares(it.id, function() if pg:IsShown() then pg.Fill() end end) end
+      if ev then shares, clash = shareOf[it.id] and shareOf[it.id][1], shareOf[it.id] and shareOf[it.id][2]
+      elseif ns.ProfSelCount() > 0 and not sel.items[it.id] then shares, clash = ProfItemShares(it.id, function() if pg:IsShown() then pg.Fill() end end) end
+      if not ev then shareOf[it.id] = { shares, clash } end
       rw.noShare = shares == false
       rw.clash = clash
-      rw.cb:SetChecked(sel.items[it.id] and true or false)
+      local part = not ev and it.var and ns.ProfVarPart and ns.ProfVarPart(it.id)
+      if ev then rw.cb:SetChecked(ns.ProfVarOn(it.id, ev.k) and true or false)
+      else rw.cb:SetChecked(sel.items[it.id] and true or false) end
+      local ct = rw.cb.GetCheckedTexture and rw.cb:GetCheckedTexture()
+      if ct then ct:SetAlpha(part and 0.45 or 1); if ct.SetDesaturated then ct:SetDesaturated(part and true or false) end end
       rw.cb:SetEnabled(not rw.noShare)
       -- 1.3zv (P126): Haken und ganze Zeile setzen den Haken gleich, jeder Klick schreibt BERUF_HAKEN ins Log
       local function Toggle(src)
@@ -6139,9 +6284,21 @@ local function BuildBerufe(pg)
           pg.Fill()
           return
         end
-        local ok, msg = ns.ProfToggleItem(it.id)
-        local on = ns.ProfSel().items[it.id] and true or false
-        if ok == false then pg.hint:SetText(msg or "") else pg.hint:SetText("") end
+        -- 1.5.00031 (A252): Zeile eines Erzes mit Arten klappt auf und zu, Haken auf einer Art schaltet nur diese
+        if it.var and not ev and src == "Zeile" then
+          pg.varOpen[it.id] = not pg.varOpen[it.id] or nil
+          if ns.TestLog then ns.TestLog("BERUF_HAKEN", ("%s %s (%d) Vorkommen"):format(pg.varOpen[it.id] and "auf" or "zu", tostring(nm), it.id)) end
+          curItem = it.id
+          pg.Fill()
+          return
+        end
+        local ok, msg
+        if ev then ok, msg = ns.ProfToggleVar(it.id, ev.k) else ok, msg = ns.ProfToggleItem(it.id) end
+        local on = (ev and ns.ProfVarOn(it.id, ev.k) or (not ev and ns.ProfSel().items[it.id])) and true or false
+        if ev then nm = ns.ProfNodeName(ev.k) end
+        if ok == false then pg.hint:SetText(msg or "")
+        elseif it.var and not ev then pg.hint:SetText(TR"Klick auf den Namen klappt die Vorkommen auf, dort jedes einzeln an oder aus.")
+        else pg.hint:SetText("") end
         if ns.TestLog then ns.TestLog("BERUF_HAKEN", ("%s %s (%d) per %s%s"):format(on and "an" or "aus", tostring(nm), it.id, src,
           ok == false and (": " .. tostring(msg)) or (ok == nil and ": unbekannte Sache" or ""))) end
         curItem = it.id
@@ -6154,19 +6311,21 @@ local function BuildBerufe(pg)
       -- Die Zahl rechts hat die Farbe wie im Spiel (ns.ProfDiff), rot = Skill noch zu tief
       rw.ic:SetDesaturated(rw.noShare)
       local col = rw.noShare and "|cff7d7d7d" or "|cffffffff"
-      local dk = ns.ProfDiff and ns.ProfDiff(it) or (can and "white" or "red")
+      local dk = ns.ProfDiff and ns.ProfDiff(vit) or (can and "white" or "red")
       local dc = "|cff" .. ((ns.PROF_DIFF_COL or {})[dk] or "ffffff")
-      rw.t:SetText(col .. ns.ProfItemName(it) .. "|r")
+      if ev then rw.t:SetText(col .. ns.ProfNodeName(ev.k) .. "|r")
+      elseif it.var then rw.t:SetText(col .. ns.ProfItemName(it) .. "|r |cff9d9d9d" .. (pg.varOpen[it.id] and "[-]" or "[+]") .. "|r")
+      else rw.t:SetText(col .. ns.ProfItemName(it) .. "|r") end
       -- 20.3y (S Test 17:01: 2 Fischnamen abgeschnitten): lange Namen passend kuerzen, ganz im Tooltip
       if ns.FitText then ns.FitText(rw.t, rw.t:GetText() or "") end
       if it.lo and it.prof == "skin" then
         rw.s:SetText(dc .. (TR"Lvl %d-%d"):format(it.lo, it.hi) .. "|r")
-      elseif (it.skill or 0) > 0 then
-        rw.s:SetText(dc .. (dk == "red" and (TR"ab %d"):format(it.skill) or tostring(it.skill)) .. "|r")
+      elseif (vit.skill or 0) > 0 then
+        rw.s:SetText(dc .. (dk == "red" and (TR"ab %d"):format(vit.skill) or tostring(vit.skill)) .. "|r")
       else
         rw.s:SetText(it.lo and (dc .. (TR"Lvl %d-%d"):format(it.lo, it.hi) .. "|r") or "")
       end
-      rw.sel:SetShown(curItem == it.id)
+      rw.sel:SetShown(curItem == it.id and not ev)
       rw:SetScript("OnEnter", function(self)
         ns.TipOwner(self, "ANCHOR_RIGHT")
         -- 1.4u (P170 soll 3): Item Tooltip wie im Spiel, sonst ueber den Link
@@ -6175,7 +6334,8 @@ local function BuildBerufe(pg)
         if not okT then GameTooltip:AddLine(ns.ProfItemName(it)) end
         if not can then GameTooltip:AddLine(none and (TR"Noch nicht gelernt: " .. p.name) or (TR"Dir fehlen noch " .. miss .. TR" Skillpunkte."), 1, 0.55, 0.2, true) end
         -- 1.3zza (K 03:28): sagen, ab wann man es anhaken und planen kann
-        if not can and (it.skill or 0) > 0 then GameTooltip:AddLine((TR"Anhaken und planen geht ab Skill %d."):format(it.skill), 1, 0.82, 0, true) end
+        if ev then GameTooltip:AddLine(ns.ProfNodeName(ev.k), 1, 0.82, 0, true) end
+        if not can and (vit.skill or 0) > 0 then GameTooltip:AddLine((TR"Anhaken und planen geht ab Skill %d."):format(vit.skill), 1, 0.82, 0, true) end
         -- 1.3zr (P120): was die Farbe der Zahl heisst
         local dtx = ({ orange = TR"Orange: bringt immer einen Skillpunkt", yellow = TR"Gelb: bringt meist einen Skillpunkt",
           green = TR"Grün: bringt selten einen Skillpunkt", grey = TR"Grau: bringt keine Skillpunkte mehr, abbauen geht" })[dk]
@@ -6192,12 +6352,12 @@ local function BuildBerufe(pg)
       rw:SetScript("OnLeave", function() GameTooltip:Hide() end)
       rw:Show()
     end
-    for i = #items + 1, #pg.rows do pg.rows[i]:Hide() end
-    child:SetHeight(#items * 25 + 6)
+    for i = #list + 1, #pg.rows do pg.rows[i]:Hide() end
+    child:SetHeight(#list * 25 + 6)
     -- 1.3zn (K 15:16): grau wegen Haken in anderen Reitern: Zeile mit Reiter und Namen, Knopf Alle Haken weg
     do
       local anyGrey = false
-      for i = 1, #items do if pg.rows[i] and pg.rows[i].noShare then anyGrey = true; break end end
+      for i = 1, #list do if pg.rows[i] and pg.rows[i].noShare then anyGrey = true; break end end
       local byProf, order = {}, {}
       if anyGrey then
         for oid in pairs(sel.items) do
@@ -6270,6 +6430,9 @@ local function JPage(key)
       { TR"Bücher", "books", function() bigView = "books"; ns.RefreshBig() end },
       { TR"Dungeons", "dungeons", function() bigView = "dungeons"; ns.RefreshBig() end },
     }
+    if ns.GEAR_REITER ~= true then table.remove(GOALS, 2) end
+    pg.cardOf = {}
+    for i, g in ipairs(GOALS) do pg.cardOf[g[2] or "opt"] = i end
     pg.cards = {}
     for i, g in ipairs(GOALS) do
       local b = T.ArtCard(pg, 200, 150)
@@ -6279,7 +6442,8 @@ local function JPage(key)
     end
     pg:SetScript("OnSizeChanged", function(self, w, h)
       local gap = 12
-      local cw = ((w or 800) - gap * 3) / 4
+      local nC = math.max(1, #self.cards)
+      local cw = ((w or 800) - gap * (nC - 1)) / nC
       local top = 176 + 12 + 44 + 6 + 8 + 14 + 22 + (self.tipOn and 20 or 0)
       local ch = math.max(110, (h or 600) - top)
       for i, b in ipairs(self.cards) do
@@ -6378,13 +6542,13 @@ local function JPage(key)
       local ng = ns.gearQuests and #ns.gearQuests or nil
       local gb = ng and (ng == 1 and TR"1 Upgrade" or (TR"%d Upgrades"):format(ng)) or TR"wird gesucht"
       if ng == 0 then gb = TR"keine Upgrades" end
-      Lk(pg.cards[2], "gear", TR"Ausrüstung", ng and (TR"%d Quests mit Upgrades"):format(ng) or TR"Quests mit besserer Ausrüstung", gb, { img = "fw_ausruestung", art = TR"Blackrock Depths", ic = "Interface\\Icons\\INV_Chest_Chain_05" })
+      if pg.cardOf.gear then Lk(pg.cards[pg.cardOf.gear], "gear", TR"Ausrüstung", ng and (TR"%d Quests mit Upgrades"):format(ng) or TR"Quests mit besserer Ausrüstung", gb, { img = "fw_ausruestung", art = TR"Blackrock Depths", ic = "Interface\\Icons\\INV_Chest_Chain_05" }) end
       local nb = ns.BookNearCount and ns.BookNearCount() or 0
       local bd, bt = 0, 0
       if ns.BookCount then bd, bt = ns.BookCount() end
-      Lk(pg.cards[3], "books", TR"Bücher", (TR"%d von %d gesammelt"):format(bd or 0, bt or 0), nb > 0 and (TR"%d in der Nähe"):format(nb) or TR"keins in der Nähe", { img = "fw_buecher", art = "Scholomance", ic = "Interface\\Icons\\INV_Misc_Book_09" })
+      Lk(pg.cards[pg.cardOf.books], "books", TR"Bücher", (TR"%d von %d gesammelt"):format(bd or 0, bt or 0), nb > 0 and (TR"%d in der Nähe"):format(nb) or TR"keins in der Nähe", { img = "fw_buecher", art = "Scholomance", ic = "Interface\\Icons\\INV_Misc_Book_09" })
       -- Dungeon: Bild vom passenden Dungeon, wenn bekannt
-      local c4 = pg.cards[4]
+      local c4 = pg.cards[pg.cardOf.dungeons]
       local fk = (UnitFactionGroup and UnitFactionGroup("player") == "Alliance") and TR"The Deadmines" or TR"Ragefire Chasm"
       local best
       for _, d in ipairs(ns.dungeons or {}) do
@@ -6597,7 +6761,7 @@ local function JPage(key)
       { TR"Quests", ns.TRKeys{ Quests = true, Questlog = true }, "Stratholme", TR"Annehmen, markieren, Belohnungen und wie voll das Questlog werden darf", "fw_ausruestung" },
       { TR"Gruppe", TR"Gruppe", TR"Blackrock Spire", TR"Zusammen spielen und teilen", "fw_dungeons" },
       { TR"Farmen", TR"Farmen", TR"Blackrock Depths", TR"Farmberufe: Kräuter, Erz, Leder, Stoff, Fleisch und Fische", "fw_beruf_kraeuter" },
-      { TR"Gold", TR"Gold", TR"Blackrock Depths", TR"Gold Quests und Preise (ab 35, bei Alles frei sofort)", "fw_ausruestung" },
+      { TR"Gold", TR"Gold", TR"Blackrock Depths", TR"Gold Mobs und Preise (ab 35, bei Alles frei sofort)", "fw_ausruestung" },
     }
     pg.cats = {}
     for i, c in ipairs(CATS) do
@@ -6752,7 +6916,10 @@ JournalShow = function(view, s, auto)
     for _, d in ipairs(defs) do
       local ok = not (d.lock and not ns.Unlocked(d.lock))
       if d.goldLock then ok = (ns.Unlocked("gold") or ns.Unlocked("rep")) and true or false end
-      if ok then list[#list + 1] = { d[1], d[2] } end
+      -- 1.5.00026 (A186): Raids und Schlachtfelder grau, solange es sie in Forever nicht gibt
+      local lbl = d[2]
+      if (d[1] == "raids" and ns.FOREVER_RAIDS ~= true) or (d[1] == "pvp" and ns.FOREVER_BG ~= true) then lbl = "|cff8c8c8c" .. lbl .. "|r" end
+      if ok then list[#list + 1] = { d[1], lbl } end
     end
     tabBar.Set(list, view)
     goldBtn:Hide()

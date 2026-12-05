@@ -263,12 +263,13 @@ do
   ns.WalkJumped = function() jumpAt = GetTime() end
   local ff = CreateFrame("Frame")
   local acc = 0
-  ff:SetScript("OnUpdate", function(_, el)
+  local ffu = function(_, el)
     acc = acc + (el or 0)
     if acc < 0.1 then return end
     acc = 0
     Sample()
-  end)
+  end
+  ff:SetScript("OnUpdate", ns.MessOnUpdate and ns.MessOnUpdate(ffu) or ffu)   -- 1.5.00040 (A331 9): gemessen
   if hooksecurefunc and JumpOrAscendStart then pcall(hooksecurefunc, "JumpOrAscendStart", function() ns.WalkJumped() end) end
 end
 -- Felder von a nach b (ohne a, mit b) mit Richtung je Schritt
@@ -416,10 +417,15 @@ local function Tick()
       local function Add(a, b, px, py)
         db.cross[a] = db.cross[a] or {}
         db.cross[a][b] = db.cross[a][b] or {}
+        -- 1.5.00002 (M70): je Uebergang auch der letzte Tag (c[3]) und an wie vielen Tagen (c[4]) du dort durch bist
+        local day = date and date("%Y%m%d") or "?"
         for _, c in ipairs(db.cross[a][b]) do
-          if math.abs(c[1] - px) < 0.03 and math.abs(c[2] - py) < 0.03 then return end
+          if math.abs(c[1] - px) < 0.03 and math.abs(c[2] - py) < 0.03 then
+            if c[3] ~= day then c[3] = day; c[4] = (tonumber(c[4]) or 1) + 1; db.crossRev = (db.crossRev or 0) + 1 end
+            return
+          end
         end
-        table.insert(db.cross[a][b], { px, py })
+        table.insert(db.cross[a][b], { px, py, day, 1 })
         db.crossRev = (db.crossRev or 0) + 1
       end
       Add(last.map, map, last.x, last.y)
@@ -947,6 +953,40 @@ local function Netz(ui)
       if id and nodes[k] then nodes[k][5] = id; nodes[k][6] = artOf[id] or "tor"; nt = nt + 1 end
     end
     N = { nodes = nodes, adj = adj, netz = true }
+    -- 1.5.00042 (A391 7, S Notiz Donnerfels Schritt 92): Stadt mit Hoehen (Donnerfels Tafelberge, Unterstadt unter Tage).
+    -- Teile des Netzes ohne Linien von S (Knoten mit Hoehe) einzeln suchen. Ein Teil mit einem Ausgang (Tor mit Hoehe, nicht
+    -- Enge, nicht Aufzug, also auto Tore und Rand am Boden) ist "aussen" (Boden um die Stadt). Damit:
+    -- a) Ziel ausserhalb der Stadt: der Weg endet nur an so einem Ausgang (vorher am Knoten, der dem Ziel am naechsten lag,
+    --    zb oben am Rand vom Tafelberg, dann gerade runter, also Sprung von der Klippe)
+    -- b) du stehst auf der Zonen Karte (Boden, zb Mulgore unter Donnerfels): Start haengt nur an Knoten am Boden oder auf
+    --    Linien von S (Aufzug), nicht an Knoten oben auf dem Tafelberg direkt ueber dir
+    -- Schalter ns.STADT_AUSGANG = false: wie vorher
+    do
+      local teil, nT, hatAus = {}, 0, {}
+      for k = 1, #nodes do
+        if not teil[k] and nodes[k][6] ~= "leer" and nodes[k][7] then
+          nT = nT + 1; teil[k] = nT
+          local st = { k }
+          while #st > 0 do
+            local u = table.remove(st)
+            for _, e2 in ipairs(adj[u]) do
+              local v = e2[1]
+              if not teil[v] and nodes[v][7] then teil[v] = nT; st[#st + 1] = v end
+            end
+          end
+        end
+      end
+      local nAus = 0
+      for k = 1, #nodes do
+        local art = nodes[k][6]
+        if nodes[k][5] and nodes[k][7] and teil[k] and art ~= "Enge" and art ~= "Aufzug" then
+          hatAus[teil[k]] = true; nodes[k][8] = true; nAus = nAus + 1
+        end
+      end
+      for k = 1, #nodes do if teil[k] and hatAus[teil[k]] then nodes[k][9] = true end end
+      N.nAus = nAus
+      if ns.TestLog then ns.TestLog("STADTTOR", ("Stadt %s: %d Teile mit Hoehe, %d Ausgaenge am Boden"):format(tostring(ui), nT, nAus)) end
+    end
     if ns.TestLog then ns.TestLog("STADTTOR", ("Stadt %s: Stadt Netz %d Knoten, %d Kanten, %d Tore"):format(tostring(ui), #nodes, ne, nt)) end
     netzC[ui] = N
     return N
@@ -1048,9 +1088,12 @@ local function HeapPop(h)
   end
   return top[1], top[2]
 end
-local function NetzWeg(N, sa, sb, ga, gb)
+local function NetzWeg(N, sa, sb, ga, gb, boden)
   local nodes, adj = N.nodes, N.adj
   local n = #nodes
+  -- 1.5.00042: Ausgaenge und Boden Teil (siehe Netz). Nur wenn die Stadt Ausgaenge am Boden hat
+  local mitAus = ns.STADT_AUSGANG ~= false and (N.nAus or 0) > 0
+  local function StartOk(i) return not (mitAus and boden) or nodes[i][9] or not nodes[i][7] end
   local dist, prev, done = {}, {}, {}
   local lim2 = ANBIND_YD * ANBIND_YD
   local heap = {}
@@ -1063,7 +1106,7 @@ local function NetzWeg(N, sa, sb, ga, gb)
   for i = 1, n do
     if nodes[i][6] ~= "leer" then
       local d2 = (nodes[i][1] - sa) ^ 2 + (nodes[i][2] - sb) ^ 2
-      if d2 <= lim2 then sNear = true; dist[i] = math.sqrt(d2) * FREI_FAKTOR; HeapPush(heap, dist[i] + H(i), i) end
+      if d2 <= lim2 and StartOk(i) then sNear = true; dist[i] = math.sqrt(d2) * FREI_FAKTOR; HeapPush(heap, dist[i] + H(i), i) end
       if not goalNear and (nodes[i][1] - ga) ^ 2 + (nodes[i][2] - gb) ^ 2 <= lim2 then goalNear = true end
     end
   end
@@ -1077,7 +1120,7 @@ local function NetzWeg(N, sa, sb, ga, gb)
       done[u] = true
       local ud = dist[u]
       local d2 = (nodes[u][1] - ga) ^ 2 + (nodes[u][2] - gb) ^ 2
-      if d2 <= lim2 or not goalNear then
+      if d2 <= lim2 or (not goalNear and (not mitAus or nodes[u][8])) then
         local tot = ud + math.sqrt(d2) * FREI_FAKTOR
         if not best or tot < best then best, bi = tot, u end
       end
@@ -1146,7 +1189,9 @@ local function GateOr(ui, fx, fy, cx, cy, force)
   local sa, sb = CityWorld(ui, fx, fy)
   local ga, gb = CityWorld(ui, cx, cy)
   if not (sa and ga) then return cx, cy end
-  local path, cost, nwhy = NetzWeg(N, sa, sb, ga, gb)
+  local path, cost, nwhy = NetzWeg(N, sa, sb, ga, gb, ns.walkInner)
+  -- 1.5.00042: kein Weg mit der Boden Regel (zb Netz Teil ohne Ausgang): einmal wie vorher
+  if not path and N.nAus and N.nAus > 0 then path, cost, nwhy = NetzWeg(N, sa, sb, ga, gb, false) end
   if not path then
     if ns.TestLog then ns.TestLog("STADTTOR", ("Stadt %s: kein Wegnetz in %d yd (%s), gerade aufs Ziel (Luftlinie %d yd, Karte %.3f %.3f)"):format(
       tostring(ui), ANBIND_YD, nwhy == "start" and "bei dir" or "beim Ziel", math.floor(dDirect), fx, fy)) end
@@ -1177,11 +1222,111 @@ local function GateOr(ui, fx, fy, cx, cy, force)
   return pts[1][1], pts[1][2]
 end
 -- naechster Punkt fuer den Pfeil (mit Karte: den Weg Stueck fuer Stueck abgehen)
-function ns.WalkNext(ui, fx, fy, tx, ty)
+-- 1.5.00044 (A395 Stufe 1, S Notizen Mulgore 77, 78, 83, 84): Hoehlen nur ueber den Eingang. Daten Karte\Forever\Hoehlen.lua
+-- (FWW_HOEHLEN, Werkzeug hoehlen_addon.py aus kacheln hoehlen.json): je Hoehle die Flaeche und je Eingang ein Punkt aussen
+-- und innen. Liegen du und das Ziel nicht in derselben Hoehle, geht der Pfeil zuerst zum Eingang (rein: aussen, dann innen;
+-- raus: innen, dann aussen), erst danach normal weiter. Vorher lief er gerade durch die Wand (Karte und Gelaende Raster
+-- kennen die Hoehlen Waende nicht). Schalter ns.HOEHLEN = false: aus. Log HOEHLE
+local HOE = {}
+local function HoehlenZone(ui)
+  local c = HOE[ui]
+  if c ~= nil then return c end
+  c = false
+  local D = type(_G.FWW_HOEHLEN) == "table" and _G.FWW_HOEHLEN[ui]
+  if type(D) == "table" then
+    c = {}
+    for _, h in ipairs(D) do
+      local m = {}
+      for part in string.gmatch(h.zeilen or "", "[^;]+") do
+        local y, xs = part:match("^(%d+):(.+)$")
+        if y then
+          y = tonumber(y)
+          for a, b in xs:gmatch("(%d+)%-(%d+)") do for x = tonumber(a), tonumber(b) do m[y * 1000 + x] = true end end
+        end
+      end
+      if h.nx and h.ny and type(h.ein) == "table" and #h.ein > 0 then c[#c + 1] = { m = m, nx = h.nx, ny = h.ny, ein = h.ein, id = h.id } end
+    end
+    if #c == 0 then c = false end
+  end
+  HOE[ui] = c
+  return c
+end
+local function InHoehle(ui, x, y)
+  local c = ui and x and y and HoehlenZone(ui)
+  if not c then return nil end
+  for _, h in ipairs(c) do
+    if h.m[math.floor(y * h.ny) * 1000 + math.floor(x * h.nx)] then return h end
+  end
+end
+ns.InHoehle = InHoehle
+local HOE_NAH = 8
+local hoeLog = {}
+local function HoeLog(art, ui, h, e)
+  local k = art .. tostring(ui) .. tostring(h and h.id)
+  local now = GetTime and GetTime() or 0
+  if hoeLog.k == k and now - (hoeLog.t or 0) < 60 then return end
+  hoeLog.k, hoeLog.t = k, now
+  if ns.TestLog then ns.TestLog("HOEHLE", ("%s Hoehle %s in %s, Eingang %.3f %.3f"):format(art, tostring(h and h.id), tostring(ui), e[1], e[2])) end
+end
+local walkHoe = false
+local function HoehleNext(ui, fx, fy, tx, ty)
+  if ns.HOEHLEN == false or walkHoe or not ns.WorldDist then return end
+  local hp, ht = InHoehle(ui, fx, fy), InHoehle(ui, tx, ty)
+  if hp == ht then return end
+  local W = ns.WorldDist
+  if hp then
+    -- du bist drin, Ziel draussen (oder in einer anderen Hoehle): zum Ausgang mit dem kleinsten Weg innen plus Rest
+    local best, bd
+    for _, e in ipairs(hp.ein) do
+      local d1 = W({ ui, fx, fy }, { ui, e[3], e[4] }) or 1e9
+      local d2 = W({ ui, e[1], e[2] }, { ui, tx, ty }) or 1e9
+      if not bd or d1 * 1.6 + d2 < bd then best, bd = e, d1 * 1.6 + d2 end
+    end
+    if not best then return end
+    local di = W({ ui, fx, fy }, { ui, best[3], best[4] }) or 0
+    HoeLog("raus aus", ui, hp, best)
+    if di > HOE_NAH then return best[3], best[4], true end
+    return best[1], best[2], true
+  end
+  -- du bist draussen, Ziel in der Hoehle: zum Eingang mit dem kleinsten Weg
+  local best, bd
+  for _, e in ipairs(ht.ein) do
+    local d1 = W({ ui, fx, fy }, { ui, e[1], e[2] }) or 1e9
+    local d2 = W({ ui, e[3], e[4] }, { ui, tx, ty }) or 1e9
+    if not bd or d1 + d2 * 1.6 < bd then best, bd = e, d1 + d2 * 1.6 end
+  end
+  if not best then return end
+  HoeLog("rein in", ui, ht, best)
+  local da = W({ ui, fx, fy }, { ui, best[1], best[2] }) or 0
+  if da <= HOE_NAH then return best[3], best[4], true end
+  -- bis zum Eingang den normalen Weg (Netz, Gelaende), ohne Weg gerade zum Eingang
+  walkHoe = true
+  local ok, rx, ry = pcall(ns.WalkNext, ui, fx, fy, best[1], best[2])
+  walkHoe = false
+  if ok and rx then return rx, ry, true end
+  return best[1], best[2], true
+end
+-- 1.5.00044 (A395 Stufe 1): kein stiller Rueckfall. Hat die Karte keinen Weg (fail) und ist das Ziel weiter als 60 yd,
+-- wird es einmal je Ziel als KEIN_WEG geloggt und gezaehlt (ns.keinWegN), der Pfeil zeigt wie bisher gerade
+local KEIN_WEG_YD = 60
+local kwS = {}
+local function KeinWeg(ui, fx, fy, tx, ty)
+  if kwS.ui == ui and math.abs((kwS.tx or -1) - tx) < 0.002 and math.abs((kwS.ty or -1) - ty) < 0.002 then return end
+  local d = ns.WorldDist and ns.WorldDist({ ui, fx, fy }, { ui, tx, ty })
+  if not d or d <= KEIN_WEG_YD then return end
+  kwS = { ui = ui, tx = tx, ty = ty }
+  ns.keinWegN = (ns.keinWegN or 0) + 1
+  if ns.TestLog then ns.TestLog("KEIN_WEG", ("kein Weg auf dem Netz von %.3f %.3f nach %s %.3f %.3f (%d yd), Pfeil gerade"):format(fx, fy, tostring(ui), tx, ty, math.floor(d))) end
+end
+local function WalkNextInner(ui, fx, fy, tx, ty)
   local db = ns.db
   if not db or db.walkPaths == false then return nil end
   local K = ns.Karte
   local city = K and K.InCity and K.InCity(ui, fx, fy)
+  if not city then
+    local hx, hy = HoehleNext(ui, fx, fy, tx, ty)
+    if hx then return hx, hy end
+  end
   local now = GetTime and GetTime() or 0
   if not city then ns.walkCity = nil end
   -- 1.1 (Ka Befund Log 08:46 "Stadt 1411: kein Wegnetz"): du stehst auf der Zonen Karte (zb Durotar) im Bereich einer Stadt.
@@ -1261,11 +1406,36 @@ function ns.WalkNext(ui, fx, fy, tx, ty)
       return x, y
     end
     if ok and y == "free" then if city and ns.walkCity then CityLog(nil) end return nil end
+    if ok and y == "fail" and not city then KeinWeg(ui, fx, fy, tx, ty) end
   end
   -- in der Stadt kein Weg im Netz: gerade aufs Ziel statt des alten Umwegs ueber das Raster
   if city then CityLog("kein Weg", city, fx, fy); return GateOr(ui, fx, fy, cx, cy) end
   local p = ns.WalkPath(ui, fx, fy, tx, ty)
   if p and p[1] and #p > 1 then return p[1][1], p[1][2] end
+end
+
+-- 1.5.00085 (Wegnetz Diagnose): warum gibt WalkNext keinen Punkt (Pfeil gerade)? Grund je Aufruf zaehlen (ns.walkNil), einmal je
+-- Ziel und Grund ins Log (NAVI_NIL). Gruende: stadt, keine_zone, hoehle (nie nil), Karte Grund (kurz, faktor, keine_route ...), walkpath
+local nilLetzt
+function ns.WalkNext(ui, fx, fy, tx, ty)
+  local K = ns.Karte
+  if K then K.letzterGrund = nil end
+  local x, y = WalkNextInner(ui, fx, fy, tx, ty)
+  if x then return x, y end
+  local g
+  if not (ns.db and ns.db.walkPaths ~= false) then g = "walkpaths_aus"
+  elseif K and K.InCity and K.InCity(ui, fx, fy) then g = "stadt"
+  elseif not (K and K.HasZone(ui)) then g = "keine_zone"
+  elseif K.letzterGrund then g = "karte_" .. K.letzterGrund
+  else g = "walkpath" end
+  ns.walkNil = ns.walkNil or {}
+  ns.walkNil[g] = (ns.walkNil[g] or 0) + 1
+  local k = ("%s:%.3f:%.3f:%s"):format(tostring(ui), tx or 0, ty or 0, g)
+  if k ~= nilLetzt then
+    nilLetzt = k
+    if ns.TestLog then ns.TestLog("NAVI_NIL", ("%s, Ziel %s %.3f,%.3f, von %.3f,%.3f, bisher %d"):format(g, tostring(ui), tx or 0, ty or 0, fx or 0, fy or 0, ns.walkNil[g])) end
+  end
+  return nil
 end
 
 -- Uebergang von Zone a nach Zone b (Punkt in Zone a), der am wenigsten Umweg macht: die Uebergaenge der Karte
@@ -1286,7 +1456,14 @@ function ns.ZoneCrossing(a, px, py, b, tx, ty)
     -- Luftlinie ist zu kurz geschaetzt: gelaufene nur, wenn sie klar besser sind als die der Karte
     if d1 and d2 and (not bd or (d1 + d2) * 1.2 < bd) then best, bd = { cx, cy }, (d1 + d2) * 1.2 end
   end
-  for _, c in ipairs(list or EMPTY) do Try(c[1], c[2]) end
+  -- 1.5.00002 (M80, M81): mit nur S Liste zaehlt ein selbst gelaufener Uebergang erst ab EIGEN_TAGE Tagen und nur, wenn die
+  -- Karte zwischen den Zonen ueberhaupt einen Uebergang kennt
+  local nur = K and K.NurListe and K.NurListe()
+  if not nur or best then
+    for _, c in ipairs(list or EMPTY) do
+      if not nur or (tonumber(c[4]) or 1) >= ((ns.XPASS and ns.XPASS.EIGEN_TAGE) or 2) then Try(c[1], c[2]) end
+    end
+  end
   if best then return best[1], best[2] end
 end
 

@@ -14,6 +14,9 @@ local HEARTH_MIN_YD = 1000
 local PORT_EXTRA = 90      -- 19.32: Teleport (Magier) erst, wenn er mindestens so viel spart
 local BOARD = 15           -- so viel vor der Abfahrt am Steg sein
 local REACH = { walk = 25, fly = 120, ride = 200, hearth = 150, portal = 150, wp = 30 }
+-- 1.5.00001: Pfeil springt zum naechsten Lauf Schritt, wenn einer der naechsten N klar naeher ist (S 19:17)
+-- Nur wenn der jetzige Wegpunkt weiter als WEIT_YD weg ist (sonst koennte ein spaeterer Punkt hinter einem Berg naeher wirken)
+ns.NAVI_WP_LOOK = { ON = true, N = 3, S = 2, BESSER_YD = 20, WEIT_YD = 150 }
 
 local pick = false         -- naechster Klick auf die Karte setzt das Ziel
 local lastPlan = 0
@@ -121,6 +124,29 @@ local function WalkPts(a, b)
     -- beide Zonen haben Daten, aber das Netz kennt keinen Weg dazwischen (oder rechnet noch)
     if K.HasZone and K.HasZone(za) and K.HasZone(zb) then
       if K.Busy and K.Busy() then planBusy = true else noLand = noLand + 1 end
+      -- 1.5.00002 (M80, S Log 17.11. 002655): Notweg nur in der Zone gerade bis zum naechsten Uebergang, dann ueber den
+      -- Zonen Graph (nie gerade ueber eine Grenze ohne Uebergang, Tausend Nadeln nach Un Goro)
+      if K.CrossLoose then
+        local okC, lo, z1, ux, uy, z2, vx, vy = pcall(K.CrossLoose, za, ax, ay, zb, bx, by)
+        if okC and lo then
+          out[#out + 1] = { z1, ux, uy }
+          local okL2, legs2 = pcall(K.CrossLegs, z1, ux, uy, z2, vx, vy)
+          if okL2 and type(legs2) == "table" and #legs2 > 0 then
+            for i, l in ipairs(legs2) do
+              if l.jump then out[#out + 1] = { l[1], l[4], l[5] } else Seg(l[1], l[2], l[3], l[4], l[5]) end
+              local nxt = legs2[i + 1]
+              if nxt and out[#out] and nxt[1] ~= l[1] then out[#out].cross = nxt[1] end
+            end
+          else
+            out[#out].cross = z2
+            out[#out + 1] = { z2, vx, vy }
+          end
+          if out[#out] and out[#out][1] ~= zb then out[#out].cross = zb end
+          out[#out + 1] = { zb, bx, by }
+          if ns.TestLog then ns.TestLog("NAVI", ("Notweg ueber Uebergang %d nach %d (Netz kennt die Stelle nicht)"):format(za, zb)) end
+          return out
+        end
+      end
     end
   end
   -- bekannter Uebergang (selbst gelaufen) zwischen den zwei Zonen
@@ -300,25 +326,127 @@ end
 -- vorher Luftlinie mal 1.2. Fuer alle Laufwege (19.21 nur ab dir und zum Ziel). Kennt das Netz keinen Landweg, zaehlt
 -- Laufen dreifach (LandF). Strecken zwischen festen Punkten (Flugmeister, Stege) gemerkt, bis sich der Zonen Graph aendert
 local walkMemo, walkMemoGen, walkMemoN = {}, -1, 0
+-- 1.5.00030 (Review N.1): Laufkanten zwischen Flugpunkten und Stegen nur bis zu so vielen yd. Erst messen (NAVI_PLAN Zeile),
+-- darum Standard aus. Zum Testen: ns.NAVI_LAUF_MAX = 1500
+ns.NAVI_LAUF_MAX = ns.NAVI_LAUF_MAX or nil
+-- 1.5.00030 (Review N.1): Zahl statt Text als Schluessel (Karte, x, y auf 1/10000), zwei Stufen
+local function PosKey(n) return ((n.map or 0) * 10000 + math.floor((n.x or 0) * 10000 + 0.5)) * 10000 + math.floor((n.y or 0) * 10000 + 0.5) end
+ns.naviStat = ns.naviStat or { walk = 0, memo = 0 }
 local function WalkD(a, b, TV)
   local fixed = (a.fp or a.dock) and (b.fp or b.dock)
   local K = ns.Karte
   local gen = K and K.XGenNow and K.XGenNow() or 0
   if walkMemoGen ~= gen or walkMemoN > 5000 then walkMemo, walkMemoGen, walkMemoN = {}, gen, 0 end
-  local key = fixed and ("%d:%.4f:%.4f:%d:%.4f:%.4f"):format(a.map or 0, a.x or 0, a.y or 0, b.map or 0, b.x or 0, b.y or 0)
-  local m = key and walkMemo[key]
-  if m then return m end
+  local ka, kb, ma
+  if fixed then
+    ka, kb = PosKey(a), PosKey(b)
+    ma = walkMemo[ka]
+    local m = ma and ma[kb]
+    if m then ns.naviStat.memo = ns.naviStat.memo + 1; return m end
+  end
+  ns.naviStat.walk = ns.naviStat.walk + 1
   local d, net
   if ns.WalkYards then d, net = ns.WalkYards(a, b) end -- nicht "x and f()", das gibt nur den ersten Wert
-  if not net then d = D(a, b) * TV.PATH * LandF(a, b) end
-  if key then walkMemo[key] = d; walkMemoN = walkMemoN + 1 end
+  if not net then
+    -- 1.5.00002 (M80): verschiedene Zonen und das Netz kennt die Stelle nicht: ueber den Zonen Graph schaetzen (in der Zone
+    -- gerade zum Uebergang), nicht die Luftlinie ueber die Grenze
+    local lo
+    if K and K.CrossLoose and a.map and b.map and a.x and b.x then
+      local okC, v = pcall(K.CrossLoose, a.map, a.x, a.y, b.map, b.x, b.y)
+      if okC and v then lo = math.max(v, D(a, b) * TV.PATH) end
+    end
+    d = lo or D(a, b) * TV.PATH * LandF(a, b)
+  end
+  if fixed then
+    if not ma then ma = {}; walkMemo[ka] = ma end
+    ma[kb] = d; walkMemoN = walkMemoN + 1
+  end
   return d
+end
+
+-- 1.5.00002 (M80, M81): Log Zeile NAVI_WEG "Kette 1441>1446>1449 | zu Fuss 2 Wechsel, ohne Uebergang 0 | fly 1 ride 0 ..."
+function ns.NaviWegLog(nv)
+  local cp = ns.cityParent or {}
+  local function Z(m) return m and (cp[m] or m) end
+  local chain, wechsel, ohne, kinds, bad = {}, 0, 0, {}, {}
+  local function Add(z)
+    z = Z(z)
+    if z and chain[#chain] ~= z then chain[#chain + 1] = z; return true end
+  end
+  local K = ns.Karte
+  local first = nv.legs[1] and (nv.legs[1].at or nv.legs[1].to)
+  if first then Add(first.map) end
+  for _, lg in ipairs(nv.legs) do
+    kinds[lg.kind] = (kinds[lg.kind] or 0) + 1
+    local a, b = lg.at, lg.to
+    if lg.kind == "walk" and a and b and Z(a.map) ~= Z(b.map) then
+      local prev = Z(a.map)
+      Add(prev)
+      for _, p in ipairs(WalkPts(a, b)) do
+        local z = Z(p[1])
+        if z and z ~= prev then
+          wechsel = wechsel + 1
+          if K and K.PairHasPass and K.PairHasPass(prev, z) == false then ohne = ohne + 1; bad[#bad + 1] = prev .. ">" .. z end
+          Add(z); prev = z
+        end
+      end
+    elseif b then
+      Add(b.map)
+    end
+  end
+  local ks = {}
+  for k, n in pairs(kinds) do ks[#ks + 1] = k .. " " .. n end
+  table.sort(ks)
+  ns.TestLog("NAVI_WEG", ("Kette %s | zu Fuss %d Wechsel, ohne Uebergang %d%s | %s"):format(table.concat(chain, ">"), wechsel, ohne,
+    #bad > 0 and (" (" .. table.concat(bad, ", ") .. ")") or "", table.concat(ks, " ")))
+end
+
+-- 1.5.00002 (Pr BER 20:25 Befund 2, Log 232632 23:08): auf Schiff oder Zeppelin den Weg ab dem Ankunft Steg vorrechnen,
+-- nach einem Wechsel des Kontinents immer neu planen (vorgerechnet, wenn du am Steg ankommst)
+ns.NAVI_KONT = { ON = true, PRE_YD = 300 }
+function ns.NaviPreRide(why)
+  local nv = ns.navi
+  if not (ns.NAVI_KONT.ON and nv and not nv.hidden and nv.dest and nv.legs) then return end
+  local lg = nv.legs[nv.cur or 1]
+  if not (lg and lg.kind == "ride" and lg.to) then return end
+  local S2 = Node(lg.to.map, lg.to.x, lg.to.y, lg.to.name)
+  if not S2 then return end
+  local t0 = debugprofilestop and debugprofilestop() or 0
+  local ok, nn = pcall(ns.NaviPlan, nv.dest.map, nv.dest.x, nv.dest.y, nv.dest.name, S2)
+  local ms = (debugprofilestop and debugprofilestop() or 0) - t0
+  if ok and nn then
+    nv.pre = { plan = nn, cont = S2.cont, at = S2 }
+    if ns.TestLog then ns.TestLog("NAVI", ("vorgerechnet ab Steg %s (%s): %d s, %d Schritte, %d ms"):format(tostring(lg.to.name), tostring(why), math.floor(nn.total or 0), #nn.legs, math.floor(ms))) end
+  elseif ns.TestLog then
+    ns.TestLog("NAVI", ("vorgerechnet ab Steg %s (%s): kein Weg%s"):format(tostring(lg.to.name), tostring(why), ok and "" or (", Fehler " .. tostring(nn))))
+  end
 end
 
 -- 19.39: Ruhestein Stand der letzten Planung (Hinweis und Log)
 local naviBind = nil
-function ns.NaviPlan(dmap, dx, dy, dname)
-  local S = Here()
+-- 1.5.00002 (Pr BER 20:25 Befund 2, Zeppelin vorrechnen): from = anderer Start Knoten (zb Ankunft Steg), sonst du
+-- 1.5.00039b (A328 1, A330 2, Sim bild_max_ms 400 bis 520 ms im Ticker Navi.lua:2134): AutoRoute rechnet NaviPlan in einer
+-- Coroutine und gibt nach einer festen Menge Arbeit ab (Rechen Zaehler, nicht ms): je Knoten Paar 1, je Fussweg Rechnung
+-- NAVI_AUTO.WALK_N, ab NAVI_AUTO.STEP_N geht es im naechsten Bild weiter. Nur fuer den eigenen Aufruf von AutoRoute, alle
+-- anderen Aufrufe rechnen wie bisher am Stueck. Kommt waehrenddessen ein anderer NaviPlan Aufruf, wird die AutoRoute Rechnung
+-- verworfen (NaviPlan teilt sich Werte wie noLand und planBusy, AutoRoute versucht es beim naechsten Tick neu)
+function ns.NaviAutoYield(cost)
+  local co = ns.naviAutoCo
+  if not co or coroutine.running() ~= co then return end
+  local NA = ns.NAVI_AUTO
+  local n = (ns.naviAutoN or 0) + (cost or 1)
+  if n >= (NA.STEP_N or 300) then
+    ns.naviAutoN = 0
+    coroutine.yield()
+  else
+    ns.naviAutoN = n
+  end
+end
+local function NaviPlanKern(dmap, dx, dy, dname, from)
+  if ns.naviAutoCo and coroutine.running() ~= ns.naviAutoCo then ns.naviAutoCo = nil end   -- 1.5.00039b: AutoRoute Rechnung verwerfen
+  local S = from or Here()
+  local planT0 = debugprofilestop and debugprofilestop() or 0   -- 1.5.00030 (Review N.1): Messung je Plan
+  ns.naviStat.walk, ns.naviStat.memo = 0, 0
   -- 17.9: im Dungeon gibt es keine Position, das Navi geht erst draussen
   if not S and ns.InInstance and ns.InInstance() then return nil, TR"Im Dungeon kennt das Spiel deine Position nicht. Draussen nochmal das Ziel wählen." end
   if not S then return nil, TR"Deine Position ist gerade nicht bekannt." end
@@ -328,9 +456,29 @@ function ns.NaviPlan(dmap, dx, dy, dname)
   planBusy = false
   local TV = ns.TRAVEL or { LOAD = 15, FLY_SPEED = 32, FLY_OVER = 25, PATH = 1.2 }
   local speed = (ns.PlanSpeed and ns.PlanSpeed()) or 7
+  -- 1.5.00116 (S 01:49): Fusswege mit gemessenem Reit Tempo (letzte 3 Std) plus Aufsitzen je Fussstueck, kurze Stuecke zu
+  -- Fuss, je nachdem was schneller ist. Sitzt du schon drauf, kostet das erste Stueck kein Aufsitzen. speed = schnellstes
+  -- Tempo (fuer Untergrenzen und Logs)
+  local nvRun, nvMount, nvAuf = 7, nil, 0
+  if ns.NaviTempo then nvRun, nvMount, nvAuf = ns.NaviTempo() end
+  local sitzt = IsMounted and ns.Api and ns.Api.U and ns.Api.U(IsMounted) and true or false
+  if from then sitzt = false end
+  if nvMount then speed = nvMount else speed = nvRun end
+  local function WalkT(wd, abStart)
+    local t = wd / nvRun
+    if nvMount then
+      local t2 = ((abStart and sitzt) and 0 or nvAuf) + wd / nvMount
+      if t2 < t then t = t2 end
+    end
+    return t
+  end
   -- 19.12 (Sascha): Ziel zu Fuss nicht erreichbar (im Berg, im tiefen Wasser, ringsum abgeschlossen): der Pin bleibt
   -- am geklickten Punkt, das Navi fuehrt zur naechsten erreichbaren Stelle und sagt, wie weit das Ziel noch weg ist
   local G, reach = Z, nil
+  -- 1.5.00010 (A089, S 22:48 Unterstadt): Ziel oder Start in einer Stadt (Unterstadt unten, Donnerfels oben): das Netz kennt
+  -- Aufzuege und Stadt Wege nicht, der Fussweg vom Flugmeister zum Ziel wurde riesig und der Flug fiel raus. Dort Luftlinie
+  -- mal PATH. Schalter ns.NAVI_STADT_LUFT (false = alt)
+  local cityG, cityS = false, S.map and ns.cityParent and ns.cityParent[S.map] and true or false
   do
     local K = ns.Karte
     local zu, zx, zy = ZoneOf(dmap, dx, dy)
@@ -345,6 +493,7 @@ function ns.NaviPlan(dmap, dx, dy, dname)
         end
       end
     end
+    cityG = inCity
     -- 1.3zd (K 07:16): Ufer Punkt von Ka geht vor (Ziel im tiefen Wasser)
     local ux, uy, ud = nil, nil, nil
     if K and K.Ufer then ux, uy, ud = K.Ufer(zu, zx, zy) end
@@ -430,10 +579,18 @@ function ns.NaviPlan(dmap, dx, dy, dname)
     done[u] = true
     local a = nodes[u]
     for v, b in ipairs(nodes) do
+      ns.NaviAutoYield(1)   -- 1.5.00039b: nur in der AutoRoute Coroutine, sonst sofort zurueck
       if not done[v] and v ~= u and b.cont == a.cont then
         -- Laufen ist nie kuerzer als die Luftlinie mal 1.2: geht es so schon nicht besser, gar nicht erst rechnen
-        if not dist[v] or bu + D(a, b) * TV.PATH / speed < dist[v] - 0.01 then
-          Relax(v, bu + WalkD(a, b, TV) / speed, { kind = "walk", from = u, t0 = bu })
+        -- 1.5.00030 (Review N.1): Laufen zwischen zwei Flugpunkten oder Stegen nur unter NAVI_LAUF_MAX yd (sonst fast nie
+        -- sinnvoll, kostet aber die meisten WalkD Aufrufe). Start (1) und Ziel (2) immer
+        local lauf = u == 1 or v == 2 or not ns.NAVI_LAUF_MAX or D(a, b) <= ns.NAVI_LAUF_MAX
+        if lauf and (not dist[v] or bu + D(a, b) * TV.PATH / speed < dist[v] - 0.01) then
+          local wd
+          if ns.NAVI_STADT_LUFT ~= false and ((v == 2 and cityG) or (u == 1 and cityS)) then wd = D(a, b) * TV.PATH else wd = WalkD(a, b, TV); ns.NaviAutoYield(ns.NAVI_AUTO.WALK_N or 20) end
+          local t = bu + WalkT(wd, u == 1)   -- 1.5.00116: Reittier und Aufsitzen
+          -- erst pruefen, dann die Kanten Tabelle bauen (vorher tausende Tabellen je Plan, fast alle sofort Muell)
+          if not dist[v] or t < dist[v] - 0.01 then Relax(v, t, { kind = "walk", from = u, t0 = bu }) end
         end
         if a.fp and b.fp then
           local air = ns.FlightTime and ns.FlightTime(a.id, b.id)
@@ -446,7 +603,8 @@ function ns.NaviPlan(dmap, dx, dy, dname)
             talk = ns.NAVI_LEARN and ns.NAVI_LEARN.TALK_S or 10
           end
           if air or tx ~= false then
-            Relax(v, bu + (air or tx or D(a, b) * 1.15 / TV.FLY_SPEED) + TV.FLY_OVER + talk, { kind = "fly", from = u, t0 = bu, measured = air ~= nil, game = tx and true or nil })
+            local t = bu + (air or tx or D(a, b) * 1.15 / TV.FLY_SPEED) + TV.FLY_OVER + talk
+            if not dist[v] or t < dist[v] - 0.01 then Relax(v, t, { kind = "fly", from = u, t0 = bu, measured = air ~= nil, game = tx and true or nil }) end
           end
         end
       end
@@ -466,6 +624,10 @@ function ns.NaviPlan(dmap, dx, dy, dname)
         if not done[jj.i] then Relax(jj.i, jj.j.sec + TV.LOAD + PORT_EXTRA, { kind = "portal", from = 1, t0 = 0, text = jj.j.text, extra = PORT_EXTRA, spell = jj.j.node and jj.j.node.port }) end
       end
     end
+  end
+  if ns.TestLog then
+    local ms = (debugprofilestop and debugprofilestop() or 0) - planT0
+    ns.TestLog("NAVI_PLAN", ("%d ms, Knoten %d, Wege gerechnet %d, aus Speicher %d, Laufen bis %s yd, Tempo Lauf %.1f Reit %s Aufsitzen %.1f s%s"):format(math.floor(ms + 0.5), #nodes, ns.naviStat.walk, ns.naviStat.memo, tostring(ns.NAVI_LAUF_MAX or "-"), nvRun, nvMount and ("%.1f"):format(nvMount) or "-", nvAuf or 0, sitzt and ", sitzt drauf" or ""))
   end
   if not dist[2] then return nil, TR"Dorthin findet das Navi keinen Weg (anderer Kontinent ohne bekannte Verbindung)." end
   -- 20.3k (S Flug Regel 21:28, K Log Z.7283: Orgrimmar nach Kreuzweg wurde zu Fuss geplant): Pruefzeile, warum kein Flug
@@ -510,6 +672,10 @@ function ns.NaviPlan(dmap, dx, dy, dname)
         local tot = fly and (d1 * TV.PATH / speed + fly + TV.FLY_OVER + d2 * TV.PATH / speed) or nil
         txt = ("%s (%d yd) nach %s (%d yd): Flug %s s (%s), Fussweg %d s"):format(tostring(f1.name), math.floor(d1), tostring(f2.name), math.floor(d2),
           tot and tostring(math.floor(tot)) or "-", src, math.floor(walkT))
+        -- 1.5.00010 (A089): was der Plan wirklich rechnet (Netz Wege zum und vom Flugmeister), damit man sieht, warum
+        local w1 = WalkD(S, f1, TV)
+        local w2 = (ns.NAVI_STADT_LUFT ~= false and cityG) and D(f2, G) * TV.PATH or WalkD(f2, G, TV)
+        txt = txt .. (" | Plan rechnet: zum Flug %d s, vom Flug %d s%s"):format(math.floor(w1 / speed), math.floor(w2 / speed), cityG and ", Ziel in Stadt" or "")
       end
       -- 1.3f (K 02:30 Nebenbei: 01:49 bis 01:54 alle 5 bis 60 s dieselbe Zeile): nur loggen, wenn sich der Plan aendert
       -- (Flugpunkte, Wahl, Flug ja nein); Zeiten und yd zaehlen nicht, die aendern sich beim Laufen dauernd
@@ -517,6 +683,53 @@ function ns.NaviPlan(dmap, dx, dy, dname)
       if fpKey ~= ns.lastFlugPlanKey then
         ns.lastFlugPlanKey = fpKey
         ns.TestLog("FLUG_PLAN", ("%d Flugpunkte im Plan, %s, Plan nimmt %s"):format(nfp, txt, flew and ("FLUG: " .. table.concat(fl, ", ")) or "keinen Flug"))
+      end
+    end)
+  end
+  -- 1.5.00114 (A536 4, S Log 03.12. 22:39 OG nach Blackrock: Navi landete in der Brennenden Steppe statt Kargath): die besten
+  -- Landepunkte nebeneinander (Landepunkt, Zeit bis zur Landung mit Flug Anteil und Quelle, Fussweg zum Ziel, gesamt), damit
+  -- S Logs zeigen, ob alle Landepunkte verglichen wurden und warum einer gewinnt. Nur die NAVI.LANDE_N naechsten Flugpunkte am
+  -- Ziel (Fussweg rechnen kostet), nur wenn sich die Auswahl aendert
+  if ns.TestLog and useFly then
+    pcall(function()
+      local cand = {}
+      for i, f in ipairs(nodes) do
+        if f.fp and f.cont == G.cont and dist[i] and prev[i] and prev[i].kind == "fly" then cand[#cand + 1] = { i = i, d = D(f, G) } end
+      end
+      table.sort(cand, function(p, q) return p.d < q.d end)
+      local rows = {}
+      for k = 1, math.min(#cand, ns.NAVI_LANDE_N or 6) do
+        local c = cand[k]
+        local f, e = nodes[c.i], prev[c.i]
+        local fussS = WalkD(f, G, TV) / speed
+        local flugS = dist[c.i] - (e.t0 or 0)
+        rows[#rows + 1] = { name = f.name or "?", bis = dist[c.i], flug = flugS, fuss = fussS, ges = dist[c.i] + fussS,
+          src = e.measured and "gemessen" or (e.game and "Spieldaten" or "Schaetzung"), yd = c.d }
+      end
+      table.sort(rows, function(p, q) return p.ges < q.ges end)
+      local land
+      do
+        local v2 = 2
+        while v2 and v2 ~= 1 do
+          local e = prev[v2]
+          if not e then break end
+          if e.kind == "fly" then land = nodes[v2] and nodes[v2].name; break end
+          v2 = e.from
+        end
+      end
+      local parts = {}
+      for k = 1, math.min(#rows, 3) do
+        local r = rows[k]
+        parts[#parts + 1] = ("%s: Landung nach %d s (letzter Flug %d s, %s), Fuss %d s (%d yd Luftlinie), gesamt %d s"):format(r.name,
+          math.floor(r.bis), math.floor(r.flug), r.src, math.floor(r.fuss), math.floor(r.yd), math.floor(r.ges))
+      end
+      if #parts > 0 then
+        local key = (table.concat(parts, "|"):gsub("%d+", "")) .. tostring(land)
+        if key ~= ns.lastLandeKey then
+          ns.lastLandeKey = key
+          ns.TestLog("NAVI_PLAN", ("Landepunkte fuer %s (%d mit Flug erreichbar): %s | Plan nimmt %s, gesamt %d s"):format(tostring(Z.name), #cand,
+            table.concat(parts, " || "), land and ("Landung " .. land) or "keinen Flug", math.floor(dist[2] or 0)))
+        end
       end
     end)
   end
@@ -713,8 +926,60 @@ function ns.NaviPlan(dmap, dx, dy, dname)
     local okT, r = pcall(ns.NaviFlugTipp, S, G, speed, dist[2] - portExtra)
     if okT then tip = r end
   end
-  return { dest = Z, reach = reach, legs = steps, total = dist[2] - portExtra, cur = 1, made = GetTime(), noLand = noLand > 0 or nil, busy = planBusy or nil,
+  return { dest = Z, reach = reach, legs = steps, total = dist[2] - portExtra, cur = 1, made = GetTime(), noLand = noLand > 0 or nil, busy = planBusy or nil, svcWait = (not ns.svcReady) or nil,
     post = postZ, postFac = postZ and EnemyName() or nil, fpTip = tip, fpRev = (ns.db and ns.db.knownFPRev) or 0, fpSig = FPSig() }
+end
+
+-- 1.5.00115 (A536, S Log 03.12. 22:39 OG nach Blackrock, Sim blackrock_v15_00114): Ziel im Berg (Blackrock zwischen Sengender
+-- Schlucht und Brennender Steppe). Vorher fuehrte das Navi nur zur naechsten erreichbaren Stelle in der Zone des Ziels (Steppe:
+-- Vahgruk, 800 s ab Grom'gol), der Durchgang durch den Berg (Karte xpass Schlucht 0.20,0.77 nach Steppe 0.12/0.14,0.19) zaehlte
+-- nicht. Jetzt: liegt das Ziel im Berg und ein Uebergang der Zone liegt hoechstens NAVI_BERG.R_YD weg, wird auch zu beiden
+-- Enden des Uebergangs geplant, Rest bis zum Ziel als Luftlinie mal PATH. Der schnellste Plan gewinnt, Ziel bleibt das geklickte.
+-- Schalter ns.NAVI_BERG.ON (false = alt). Log NAVI_PLAN "Ziel im Berg"
+ns.NAVI_BERG = { ON = true, R_YD = 900, MAX = 4 }
+local bergTief = false
+function ns.NaviPlan(dmap, dx, dy, dname, from)
+  local nv, why = NaviPlanKern(dmap, dx, dy, dname, from)
+  local NB = ns.NAVI_BERG
+  if bergTief or not (NB and NB.ON and nv and nv.reach and nv.reach.why ~= "wasser") then return nv, why end
+  local K = ns.Karte
+  if not (K and K.PassesNear and ns.WorldDist) then return nv, why end
+  local zu, zx, zy = ZoneOf(dmap, dx, dy)
+  local okP, ps = pcall(K.PassesNear, zu, zx, zy, NB.R_YD)
+  if not (okP and type(ps) == "table" and #ps > 0) then return nv, why end
+  local TV = ns.TRAVEL or { PATH = 1.2 }
+  local speed = (ns.PlanSpeed and ns.PlanSpeed()) or 7
+  local function Rest(m, x, y) local d = ns.WorldDist({ m, x, y }, { dmap, dx, dy }); return d end
+  local best, bestT = nv, (tonumber(nv.total) or 0) + (nv.reach.d or 0) * TV.PATH / speed
+  local zeilen = { ("Basis %d s (Rest %d yd)"):format(math.floor(bestT), nv.reach.d or 0) }
+  local n = 0
+  bergTief = true
+  local okL, errL = pcall(function()
+  for _, q in ipairs(ps) do
+    for _, e in ipairs({ { q.z, q.x, q.y }, { q.z2, q.x2, q.y2 } }) do
+      if n < NB.MAX and e[1] and e[2] then
+        n = n + 1
+        local ok, alt = pcall(NaviPlanKern, e[1], e[2], e[3], dname, from)
+        local rd = Rest(e[1], e[2], e[3])
+        if ok and alt and rd and not alt.reach then
+          local tt = (tonumber(alt.total) or 0) + rd * TV.PATH / speed
+          zeilen[#zeilen + 1] = ("Uebergang %s %.3f,%.3f: %d s plus Rest %d yd = %d s"):format(tostring(e[1]), e[2], e[3], math.floor(alt.total or 0), math.floor(rd), math.floor(tt))
+          if tt < bestT - 1 then
+            alt.dest = nv.dest
+            alt.reach = { d = math.floor(rd), why = nv.reach.why, berg = true }
+            local last = alt.legs and alt.legs[#alt.legs]
+            if last then last.text = TR"Zur nächsten erreichbaren Stelle"; last.reach = alt.reach end
+            best, bestT = alt, tt
+          end
+        end
+      end
+    end
+  end
+  end)
+  bergTief = false
+  if not okL then zeilen[#zeilen + 1] = "Fehler " .. tostring(errL); best = nv end
+  if ns.TestLog then ns.TestLog("NAVI_PLAN", ("Ziel im Berg %s: %s | genommen %s"):format(tostring(dname), table.concat(zeilen, "; "), best == nv and "Basis" or "Uebergang")) end
+  return best, why
 end
 
 ------------------------------------------------------------
@@ -754,24 +1019,39 @@ end
 -- startet und beendet, steht jetzt im Log (NAVI "Start von" / "Ende von", je Sitzung hoechstens FLAP_LOG_N mal). Kommt ein
 -- neues Navi, das nicht vom Spieler gewaehlt ist, kurz nachdem eins beendet wurde (FLAP_GAP_S), zaehlt das als hin und
 -- her. Ab FLAP_MAX Mal in FLAP_WIN_S sind solche Navis FLAP_BLOCK_S gesperrt: der Pfeil bleibt auf der Route
-local FLAP_GAP_S, FLAP_WIN_S, FLAP_MAX, FLAP_BLOCK_S, FLAP_LOG_N = 8, 30, 2, 30, 20
+-- 1.5.00068 (A425): FLAP_LOG_N 60 statt 20, die Pruefungen erkennen Sim Navi Tests an der Zeile "Start von"
+local FLAP_GAP_S, FLAP_WIN_S, FLAP_MAX, FLAP_BLOCK_S, FLAP_LOG_N = 8, 30, 2, 30, 60
 local flap = { n = 0, t0 = 0, stopT = 0, blockT = 0, logN = 0 }
+-- 1.5.00067 (A422 3, Sim basis20_00063 durotar 854071: Navi zum Gastwirt Shul'kar im Oedland, Zeile "Start von" nach 258
+-- Zeichen abgeschnitten, nur FlapLog und Start zu sehen): ohne "stack traceback", ohne Pfade, ohne die eigenen Zeilen
+-- (Caller, FlapLog, Start), nur Datei:Zeile und Funktion, hoechstens 4 Aufrufer. Dazu das Ziel des Navis
 local function Caller()
   if not debugstack then return "?" end
-  local ok, st = pcall(debugstack, 3, 3, 0)
+  local ok, st = pcall(debugstack, 3, 8, 0)
   if not ok or type(st) ~= "string" then return "?" end
-  st = st:gsub("Interface[/\\]AddOns[/\\]", ""):gsub("\n", " < ")
-  return st:sub(1, 200)
+  local out = {}
+  for line in st:gmatch("[^\n]+") do
+    if #out >= 4 then break end
+    if not line:find("traceback") and not line:find("'FlapLog'") and not line:find("'Caller'") and not line:find("in function 'Start'")
+      and not line:find("^%s*%[C%]") then
+      local f, l = line:match("([%w_]+)%.lua:(%d+)")
+      local fn = line:match("in function '([^']+)'") or line:match("in function <[^>]-:(%d+)>") or line:match("in (main chunk)") or "?"
+      if f then out[#out + 1] = ("%s:%s %s"):format(f, l, fn) end
+    end
+  end
+  return #out > 0 and table.concat(out, " < ") or "?"
 end
-local function FlapLog(what)
+local function FlapLog(what, nv)
   if not ns.TestLog or flap.logN >= FLAP_LOG_N then return end
   flap.logN = flap.logN + 1
-  ns.TestLog("NAVI", what .. " von: " .. Caller())
+  local d = nv and nv.dest
+  ns.TestLog("NAVI", ("%s von: %s%s"):format(what, Caller(), d and (" | Ziel %s (Karte %s)"):format(tostring(d.name), tostring(d.map)) or ""))
 end
 
 local function Stop(msg)
   local nv = ns.navi
-  if nv then flap.stopT = GetTime(); FlapLog("Ende") end
+  ns.navGegen = nil -- 1.5.00105: Ja im Popup Gegenfraktion gilt nur bis das Navi endet
+  if nv then flap.stopT = GetTime(); FlapLog("Ende", nv) end
   ns.navi = nil
   if ns.db then ns.db.naviDest = nil end
   if nv and ns.serviceTarget == nv.st then ns.serviceTarget = nil end
@@ -799,7 +1079,7 @@ local function Start(nv, quiet, hidden, user)
       end
     end
   end
-  FlapLog("Start")
+  FlapLog("Start", nv)
   -- 20.3z3 (K 18:08 N2, Ad Z5): ein Navi von einer Seite (Berufe, Farm, Gold, Tour Anweg) bleibt auch nach einem Neuplanen
   -- (Flugpunkte, neuer Weg ab hier, Einblenden) eines: der neue Plan erbt das Zeichen vom alten mit gleichem Ziel
   local old = ns.navi
@@ -813,12 +1093,29 @@ local function Start(nv, quiet, hidden, user)
   if ns.db then ns.db.naviDest = { map = nv.dest.map, x = nv.dest.x, y = nv.dest.y, name = nv.dest.name, hidden = hidden or nil, seite = nv.zielSeite or nil } end
   if not quiet then
     ns.Print((TR"Navi nach %s: ca %s"):format(nv.dest.name or "?", ns.Clock and ns.Clock(nv.total) or math.floor(nv.total) .. "s"))
-    for i, lg in ipairs(nv.legs) do
-      local extra = ""
+    -- 1.5.00005 (CHAT_DOPPELT A037): Wegpunkte hintereinander als eine Zeile "Wegpunkt 1 bis 4", vorher eine Zeile
+    -- je Wegpunkt, die sich nur in den Zahlen unterschieden. Ein Wegpunkt mit Zonen Wechsel schliesst die Zeile ab.
+    local nr, i, L = 0, 1, nv.legs
+    while L[i] do
+      local lg, extra = L[i], ""
+      local txt, sec = lg.text, lg.sec or 0
+      if lg.wp then
+        local j = i
+        while L[j + 1] and L[j + 1].wp and not (L[j].at and L[j].at.cross) do j = j + 1; sec = sec + (L[j].sec or 0) end
+        if j > i then
+          local a = tostring(L[i].text):match("%d+") or "?"
+          txt = (TR"Wegpunkt %s bis %s"):format(a, tostring(L[j].text):match("%d+") or "?")
+          local zn = L[j].at and L[j].at.cross and ns.ZoneName and ns.ZoneName(L[j].at.cross)
+          if zn then txt = (TR"%s, weiter nach %s"):format(txt, zn) end
+        end
+        i = j
+      end
       -- 19.21: Zeit aus den Spieldaten ist nicht geschaetzt
       if lg.kind == "fly" and not lg.measured and not lg.game then extra = TR" (Flugzeit geschätzt)" end
       if lg.kind == "ride" and not lg.exact then extra = TR" (Abfahrt unbekannt, mittlere Wartezeit)" end
-      ns.Print(("  %d. %s, %s%s"):format(i, lg.text, ns.Clock and ns.Clock(lg.sec) or math.floor(lg.sec) .. "s", extra))
+      nr = nr + 1
+      ns.Print(("  %d. %s, %s%s"):format(nr, txt, ns.Clock and ns.Clock(sec) or math.floor(sec) .. "s", extra))
+      i = i + 1
     end
   end
   if nv.noLand and not quiet then
@@ -863,6 +1160,9 @@ local function Start(nv, quiet, hidden, user)
         nb2.known and "bekannt" or "unbekannt", tostring(nb2.home), (ns.db and ns.db.bindInn) and (" Karte " .. tostring(ns.db.bindInn[1])) or "")
     end
     ns.TestLog("NAVI", ("Ziel %s (Karte %s %.3f,%.3f), ca %d s: %s"):format(tostring(nv.dest.name), tostring(nv.dest.map), nv.dest.x, nv.dest.y, math.floor(nv.total), table.concat(parts, ", ")))
+    -- 1.5.00002 (M80, M81, Sim Test K): Zonen Kette des Plans, Laufen ueber Zonen mit den Zonen dazwischen. Jeder
+    -- Zonen Wechsel zu Fuss muss einen Uebergang der Karte haben ("ohne Uebergang" muss 0 sein)
+    if ns.TestLogActive and ns.TestLogActive() then pcall(ns.NaviWegLog, nv) end
     -- 20.3n (Na, Punkt 26 / Ge): Karte und Koordinaten jedes Abschnitts, damit man den Weg ueber das Netz nachrechnen kann
     local wl = {}
     for wi, lg in ipairs(nv.legs) do
@@ -924,10 +1224,64 @@ function ns.NaviLabel()
   return nv and ((TR"Navi: %s"):format(nv.dest.name or "?")) or nil
 end
 
+-- 1.5.00105 (A504 2, S Ja 03.12. 00:48): Popup Gegenfraktion. Beim Setzen eines Wegpunkts rechnet das Navi einmal zusaetzlich
+-- mit Schiff und Zeppelin der anderen Fraktion (ns.navGegen, Travel.lua). Ist das klar schneller (GEGEN.MIN_S und GEGEN.ANTEIL),
+-- fragt ein Fenster Ja/Nein. Nein oder Schliessen: genau das alte Navi (laeuft schon). Ja: Navi mit diesem Weg, gilt bis zum
+-- naechsten Wegpunkt oder bis das Navi endet. Nur Log Zeilen NAVI_GEGEN, sonst nichts im Chat
+ns.NAVI_GEGEN = { ON = true, MIN_S = 60, ANTEIL = 0.15 }
+local function GegenLeg(nv)
+  local my = UnitFactionGroup and UnitFactionGroup("player")
+  for _, lg in ipairs(nv and nv.legs or {}) do
+    if lg.l and lg.l.faction and lg.l.faction ~= my then return lg end
+  end
+end
+local function GegenPopup(alt, alt0, name)
+  if not StaticPopupDialogs then return end
+  local lg = GegenLeg(alt)
+  StaticPopupDialogs["KZLG_NAVI_GEGEN"] = StaticPopupDialogs["KZLG_NAVI_GEGEN"] or {
+    button1 = YES or TR"Ja", button2 = NO or TR"Nein", timeout = 0, whileDead = true, hideOnEscape = true, preferredIndex = 3,
+  }
+  local d = StaticPopupDialogs["KZLG_NAVI_GEGEN"]
+  -- 1.5.00108 (A523, S3 09:36): fuer alle Linien, aber mit klarem Hinweis auf feindliche Wachen
+  d.text = (TR"Schneller mit %s der anderen Fraktion (%s statt %s).\n\nAchtung: der Weg ist nicht sicher, an Steg und Hafen der anderen Fraktion stehen feindliche Wachen. Nehmen?"):format(tostring(lg and lg.text or TR"Schiff"),
+    ns.Clock and ns.Clock(alt.total) or (math.floor(alt.total) .. " s"), ns.Clock and ns.Clock(alt0) or (math.floor(alt0) .. " s"))
+  d.OnAccept = function()
+    ns.navGegen = true
+    local ok, nv2 = pcall(ns.NaviPlan, alt.dest.map, alt.dest.x, alt.dest.y, name)
+    if ok and nv2 then
+      Start(nv2, nil, nil, true)
+      ns.navGegen = true -- Start beendet das alte Navi (Stop setzt es zurueck), darum hier nochmal
+    else
+      ns.navGegen = nil
+    end
+    if ns.TestLog then ns.TestLog("NAVI_GEGEN", ("Ja: %s, %s"):format(tostring(name), ok and nv2 and ("%d s"):format(math.floor(nv2.total)) or "kein Weg")) end
+  end
+  d.OnCancel = function(_, _, why)
+    if ns.TestLog then ns.TestLog("NAVI_GEGEN", ("Nein (%s): altes Navi bleibt"):format(tostring(why or "nein"))) end
+  end
+  StaticPopup_Show("KZLG_NAVI_GEGEN")
+  -- 1.5.00122 (A553 4): Fenster gezeigt auch ins Log (vorher nur die Antwort)
+  if ns.TestLog then ns.TestLog("NAVI_GEGEN", ("Fenster gezeigt: %s, %s statt %d s"):format(tostring(name), tostring(lg and lg.l and lg.l.name or "?"), math.floor(alt0 or 0))) end
+end
 function ns.NaviTo(map, x, y, name)
+  ns.navGegen = nil
   local nv, err = ns.NaviPlan(map, x, y, name)
   if not nv then ns.Print(TR"Navi: " .. (err or "?")); return end
   Start(nv, nil, nil, true)
+  local G = ns.NAVI_GEGEN
+  if not (G.ON and nv.total) then return end
+  ns.navGegen = true
+  local ok, alt = pcall(ns.NaviPlan, map, x, y, name)
+  ns.navGegen = nil
+  if not (ok and alt and alt.total and GegenLeg(alt)) then
+    -- 1.5.00122 (A553 4): auch ins Log, wenn es keinen schnelleren Weg mit der anderen Fraktion gibt (darum kein Fenster)
+    if ns.TestLog then ns.TestLog("NAVI_GEGEN", ("%s: kein Weg mit der anderen Fraktion, kein Fenster (eigene %d s)"):format(tostring(name), math.floor(nv.total))) end
+    return
+  end
+  local gain = nv.total - alt.total
+  if ns.TestLog then ns.TestLog("NAVI_GEGEN", ("%s: eigene Fraktion %d s, mit anderer Fraktion %d s"):format(tostring(name), math.floor(nv.total), math.floor(alt.total))) end
+  if gain >= G.MIN_S and gain >= nv.total * G.ANTEIL then pcall(GegenPopup, alt, nv.total, name)
+  elseif ns.TestLog then ns.TestLog("NAVI_GEGEN", ("%s: andere Fraktion nur %d s schneller, kein Fenster (Grenze %d s und %d Prozent)"):format(tostring(name), math.floor(gain), G.MIN_S, math.floor(G.ANTEIL * 100))) end
 end
 
 -- 20.3h (Na, test_203g Punkt 6/8/13): Pfeil zu einem Ziel von einer Seite (Questgeber, Dungeon Eingang, Farmgebiet, Buch).
@@ -1173,6 +1527,35 @@ local function Tick()
       end
     end
   end
+  -- 1.5.00001 (M64 Rest): geplant, bevor der Dienste Index fertig war (Flugmeister nur aus den Flug Daten): einmal still
+  -- neu planen, sobald er fertig ist
+  if nv.svcWait and ns.svcReady and not onTaxi and not onBoat then
+    nv.svcWait = nil
+    local nn = ns.NaviPlan(nv.dest.map, nv.dest.x, nv.dest.y, nv.dest.name)
+    if nn then
+      if ns.TestLog then ns.TestLog("NAVI", ("neu geplant (Flugmeister Index fertig), %d s statt %d s"):format(math.floor(nn.total or 0), math.floor(nv.total or 0))) end
+      Start(nn, true)
+      return
+    end
+  end
+  -- 1.5.00002 (Log 232632 23:08, Pr BER 20:25): Kontinent gewechselt (Schiff, Zeppelin, Portal): immer neu planen, den auf
+  -- der Fahrt vorgerechneten Plan nehmen, wenn du am Steg angekommen bist
+  if ns.NAVI_KONT.ON and not onTaxi and not onBoat then
+    if nv.lastCont and nv.lastCont ~= P.cont then
+      nv.lastCont = P.cont
+      local pre, nn, src = nv.pre, nil, "neu"
+      nv.pre = nil
+      if pre and pre.cont == P.cont and D(P, pre.at) < ns.NAVI_KONT.PRE_YD then nn, src = pre.plan, "vorgerechnet" end
+      if not nn then nn = ns.NaviPlan(nv.dest.map, nv.dest.x, nv.dest.y, nv.dest.name) end
+      if nn then
+        if ns.TestLog then ns.TestLog("NAVI", ("neu geplant (Kontinent, %s): %d s, %d Schritte"):format(src, math.floor(nn.total or 0), #nn.legs)) end
+        nn.lastCont = P.cont
+        Start(nn, true)
+        return
+      end
+    end
+    nv.lastCont = P.cont
+  end
   -- 19.32 (Navi Chat): neue Flugpunkte gelernt (Flugkarte offen, gelandet): einmal still neu planen, nicht in der Luft
   if not onTaxi and not onBoat and ns.db and (ns.db.knownFPRev or 0) ~= (nv.fpRev or 0) then
     nv.fpRev = ns.db.knownFPRev or 0
@@ -1224,6 +1607,26 @@ local function Tick()
       Start(nn, true)
     end
     return
+  end
+  -- 1.5.00001 (Pr BER 20:25 Befund 4, S FEHL 19:17: Pfeil zeigte 3330 yd zurueck auf einen alten Wegpunkt): alle WP_LOOK.S
+  -- Sekunden die naechsten WP_LOOK.N Lauf Schritte pruefen. Ist einer davon klar naeher (BESSER_YD), dorthin springen.
+  -- Nur Laufen, nie ueber einen Flug, eine Fahrt oder einen Ruhestein hinweg
+  local WL = ns.NAVI_WP_LOOK
+  if WL.ON and lg.kind == "walk" and lg.to and not onTaxi and not onBoat and P.cont == lg.to.cont
+    and GetTime() - (nv.wpLook or 0) >= WL.S then
+    nv.wpLook = GetTime()
+    local dNow, jump = D(P, lg.to), nil
+    for k = (dNow > WL.WEIT_YD) and (nv.cur + 1) or (#nv.legs + 1), math.min(#nv.legs - 1, nv.cur + WL.N) do
+      local l2 = nv.legs[k]
+      if l2.kind ~= "walk" or not l2.to or l2.to.cont ~= P.cont then break end
+      if D(P, l2.to) < dNow - WL.BESSER_YD then jump = k end
+    end
+    if jump then
+      if ns.TestLog then ns.TestLog("NAVI", ("Schritt %d/%d: %s (naeher als Wegpunkt %d, %d yd)"):format(jump, #nv.legs, nv.legs[jump].text, nv.cur, math.floor(dNow))) end
+      nv.cur = jump
+      SetTarget()
+      return
+    end
   end
   -- Wegpunkt: schon daran vorbei (naeher am naechsten Schritt als der Wegpunkt selbst), dann weiter
   local nx = nv.legs[nv.cur + 1]
@@ -1363,7 +1766,8 @@ function ns.NaviQueue(nv, i, lg, goal, from, xg)
   if i == nv.cur then table.insert(queue, 1, q) else queue[#queue + 1] = q end
   if not qFrame then
     qFrame = CreateFrame("Frame")
-    qFrame:SetScript("OnUpdate", function() pcall(QStep) end)
+    local qf = function() pcall(QStep) end
+    qFrame:SetScript("OnUpdate", ns.MessOnUpdate and ns.MessOnUpdate(qf) or qf)   -- 1.5.00040 (A331 9): gemessen
   end
   qFrame:Show()
 end
@@ -1513,7 +1917,10 @@ local function DpRoute(P)
       local toCur = 0
       if P and cur.map and ns.MapWorld then
         local c, wx, wy = ns.MapWorld(cur.map, cur.x, cur.y)
-        if c and c == P.cont then toCur = math.sqrt((wx - P.wx) ^ 2 + (wy - P.wy) ^ 2) * (TV.PATH or 1.2) / math.max(1, speed) end
+        if c and c == P.cont then toCur = math.sqrt((wx - P.wx) ^ 2 + (wy - P.wy) ^ 2) * (TV.PATH or 1.2) / math.max(1, speed)
+        -- 1.5.00005 (M93, S Log 17.11. 19:05): Schritt auf einem anderen Kontinent, Weg dorthin unbekannt: keine Vorschau
+        -- (sonst stand "du brauchst ca 0:00" in Schlingendorntal fuer das Schiff in Tanaris)
+        elseif c and P.cont and c ~= P.cont then return nil end
       end
       local need = math.max(0, (s.t or 0) - (cur.t or 0)) + toCur
       local name = ("%s %s"):format(tostring(a.kind or TR"Reise"), (TR"nach %s"):format(tostring(a.dest or a.quest or "?")))
@@ -1784,19 +2191,77 @@ local function Click()
   -- dahin). Er blendet nie ein Navi aus, das zu einer anderen Funktion gehoert (Berufe, Farm, Gold, Zusatz Route, Tour:
   -- Anweg einmal, danach Kreislauf im selben Menue Punkt). Mit so einem Anweg Navi startet der Klick die Zielwahl; das
   -- neue Ziel ist dann ein eigener Navi Schritt, danach geht die Route wie vorher weiter.
+  -- 1.5.00001 (S VERB 19:16, Pr BER 20:25): der Knopf blendet ein laufendes Navi nicht mehr aus. Klick = Zielwahl (dann auf
+  -- die Karte klicken, auch wenn schon ein Navi laeuft, das neue Ziel ersetzt es), nochmal Klick = Zielwahl abbrechen,
+  -- Shift Klick = Navi beenden
   local nv = ns.navi
-  if nv and not nv.zielSeite then
-    if nv.hidden then ns.NaviShow(); pick = false; return end
-    Stop(TR"Navi beendet, Pfeil wieder auf der Route."); pick = false; return
+  if nv and IsShiftKeyDown and IsShiftKeyDown() then
+    Stop(TR"Navi beendet, Pfeil wieder auf der Route."); pick = false
+    if ns.MapButtonText then ns.MapButtonText() end
+    return
   end
   pick = not pick
-  if pick then ns.Print(TR"Navi: jetzt auf der Karte auf dein Ziel klicken.") end
+  if pick then
+    -- 1.5.00004 (M87, S 18:27): die alte Navigation ist schon beim Klick auf den Knopf ganz weg (Plan, Linie auf Karte und
+    -- Minimap, Ziel, vorgerechneter Plan, Warteschlange leert sich ohne Navi selbst), erst dann wird das neue Ziel gesetzt
+    if nv then
+      Stop()
+      if ns.TestLog then ns.TestLog("NAVI", ("alte Navigation beendet (Setz Modus), Ziel war %s"):format(tostring(nv.dest and nv.dest.name))) end
+    end
+    ns.Print(TR"Navi: jetzt auf der Karte auf dein Ziel klicken.")
+  end
+  if ns.NaviPickCursor then ns.NaviPickCursor() end
   if ns.MapButtonText then ns.MapButtonText() end
+end
+ns.NaviPicking = function() return pick end
+
+-- 1.5.00004 (M85, S 18:25): solange der Setz Modus an ist, zeigt die Karte beim Mauszeiger die Nadel (Spitze oben links)
+-- 1.5.00005 (M95, S 00:19 "nur ein schwarzes viereck"): SetCursor mit eigener Datei zeigt im Spiel ein schwarzes Quadrat
+-- (Hardware Zeiger nimmt keine Addon TGA). Jetzt bleibt der normale Zeiger und die Nadel haengt als Bild unten rechts daran
+-- (wie das Symbol beim Ziehen). HW = true probiert wieder SetCursor (nur zum Testen).
+ns.NAVI_PICK = { CURSOR = "Interface\\AddOns\\" .. ADDON .. "\\Media\\fw_cursor_nadel", HW = false, GROESSE = 28, DX = 6, DY = -6 }
+local pickF, pickCur, pickTex
+function ns.NaviPickCursor()
+  local P = ns.NAVI_PICK
+  if not pickF then
+    pickF = CreateFrame("Frame", nil, UIParent)
+    pickF:SetFrameStrata("TOOLTIP")
+    pickF:SetSize(P.GROESSE, P.GROESSE)
+    pickF:EnableMouse(false)
+    pickTex = pickF:CreateTexture(nil, "OVERLAY")
+    pickTex:SetAllPoints()
+    pickTex:SetTexture(P.CURSOR)
+    pickF:Hide()
+    pickF.t = CreateFrame("Frame")
+    pickF.t:Hide()
+    pickF.t:SetScript("OnUpdate", function(self)
+      local sc = WorldMapFrame and WorldMapFrame.ScrollContainer
+      local over = pick and sc and sc:IsVisible() and sc:IsMouseOver()
+      if over then
+        local x, y = GetCursorPosition()
+        local es = UIParent:GetEffectiveScale()
+        pickF:ClearAllPoints()
+        pickF:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", x / es + P.DX, y / es + P.DY)
+        if not pickF:IsShown() then pickF:Show() end
+        if P.HW and not pickCur then SetCursor(P.CURSOR); pickCur = true end
+      else
+        if pickF:IsShown() then pickF:Hide() end
+        if pickCur then ResetCursor(); pickCur = nil end
+      end
+      if not pick then
+        pickF:Hide(); if pickCur then ResetCursor(); pickCur = nil end; self:Hide()
+      end
+    end)
+  end
+  if pick then pickF.t:Show()
+  else pickF:Hide(); if pickCur then ResetCursor(); pickCur = nil end end
 end
 
 if ns.AddMapButton then
-  ns.AddMapButton({ key = "navi", icon = "Interface\\Icons\\INV_Misc_Spyglass_03", name = TR"Navi",
-    tip = TR"Klick hier, dann auf der Karte dein Ziel. Der Pfeil nimmt den schnellsten Weg, auch mit Flug, Schiff, Ruhestein und Teleport. Nochmal klicken beendet es.",
+  -- 1.5.00004 (M86): Symbol aus dem eigenen Figma Atlas (Karte mit Stecknadel wie Ziel waehlen), pick = Setz Modus leuchtet
+  -- 1.5.00005 (A039 M86, S 00:19 "eher was wie eine Nadel"): eigenes Nadel Symbol (Media\\fw_navi_nadel), ganz gezeigt
+  ns.AddMapButton({ key = "navi", icon = "Interface\\AddOns\\" .. ADDON .. "\\Media\\fw_navi_nadel", iconFull = true, pick = function() return pick end, name = TR"Navi",
+    tip = TR"Klick hier, dann auf der Karte dein Ziel. Der Pfeil nimmt den schnellsten Weg, auch mit Flug, Schiff, Ruhestein und Teleport. Geht auch, wenn schon ein Navi läuft. Shift Klick beendet das Navi.",
     on = function() return pick or (ns.navi ~= nil and not ns.navi.hidden and not ns.navi.zielSeite) end, click = Click })
 end
 
@@ -1808,6 +2273,10 @@ end
 -- Route. Ruhestein nicht (der hat seinen eigenen Hinweis). Je Schritt hoechstens alle AUTO_RETRY_S neu und nur, wenn du
 -- seitdem AUTO_MOVE_YD weiter bist. Schalter db.naviAuto=false: aus
 local AUTO_EVERY_S, AUTO_MIN_YD, AUTO_GAIN_S, AUTO_RETRY_S, AUTO_MOVE_YD = 5, 600, 60, 60, 200
+-- 1.5.00005 (A019 4 und 5: Navi.lua AutoRoute 153 ms je Minute, NAVI_WEG Zeile alle 33 s): bleibt der Schritt zu Fuss,
+-- wartet der naechste Versuch fuer denselben Schritt doppelt so lange (60, 120, 240 bis AUTO_MAX_S) und erst, wenn du
+-- mindestens AUTO_MOVE_F des Wegs (oder AUTO_MOVE_YD) weiter bist. Vorher rechnete NaviPlan jede Minute neu.
+ns.NAVI_AUTO = { MAX_S = 600, MOVE_F = 0.25 }
 local autoTry = {}
 local function AutoRoute()
   local db = ns.db
@@ -1829,23 +2298,40 @@ local function AutoRoute()
   local now = GetTime()
   local tr = autoTry
   if tr.idx == idx and tr.started then return end -- je Schritt nur einmal von selbst (weggeklickt bleibt weg)
-  if tr.idx == idx and tr.t and (now - tr.t < AUTO_RETRY_S or (tr.P and tr.P.cont == P.cont and D(tr.P, P) < AUTO_MOVE_YD)) then return end
-  autoTry = { idx = idx, t = now, P = P }
+  local NA = ns.NAVI_AUTO
+  if tr.idx == idx and tr.t then
+    local wait = tr.wait or AUTO_RETRY_S
+    local moveYd = math.max(AUTO_MOVE_YD, (tr.dist or 0) * (NA.MOVE_F or 0))
+    if now - tr.t < wait or (tr.P and tr.P.cont == P.cont and D(tr.P, P) < moveYd) then return end
+  end
+  -- 1.5.00039b (A330 2): Ergebnis "bleibt zu Fuss" je Start Feld (NEIN_YD) und Ziel merken, dann NEIN_S lang nicht neu rechnen
+  local neinKey = ("%s:%d:%d|%s:%d:%d"):format(tostring(st.map), math.floor(st.x * 1000), math.floor(st.y * 1000), tostring(P.cont),
+    math.floor(P.wx / (NA.NEIN_YD or 200)), math.floor(P.wy / (NA.NEIN_YD or 200)))
+  NA.nein = NA.nein or {}
+  local nt = NA.nein[neinKey]
+  if nt and now - nt < (NA.NEIN_S or 900) then return end
+  local function Nein() NA.nein[neinKey] = now end
+  local wait0 = (tr.idx == idx and tr.wait) and math.min((NA.MAX_S or 600), tr.wait * 2) or AUTO_RETRY_S
+  autoTry = { idx = idx, t = now, P = P, wait = wait0, dist = (P.cont == G.cont) and D(P, G) or nil }
   local name = st.who or st.npc or st.quest or st.name or TR"Route Schritt"
   if type(name) ~= "string" then name = TR"Route Schritt" end
-  local ok, nv = pcall(ns.NaviPlan, st.map, st.x, st.y, name)
-  if not (ok and nv and nv.legs) then return end
+  -- 1.5.00039b: direkt statt pcall (in Lua 5.1 geht yield nicht ueber pcall), Fehler faengt coroutine.resume in NaviAutoStart
+  local nv = ns.NaviPlan(st.map, st.x, st.y, name)
+  if not (nv and nv.legs) then Nein(); return end
+  -- die Rechnung lief ueber mehrere Bilder: hat sich inzwischen etwas geaendert, nichts starten
+  if ns.navi or ns.serviceTarget or not (db.opt and (db.opt.idx or 1) == idx) then return end
   local ride, hearth = false, false
   for _, lg in ipairs(nv.legs) do
     if lg.kind == "fly" or lg.kind == "ride" or lg.kind == "portal" then ride = true end
     if lg.kind == "hearth" then hearth = true end
   end
-  if not ride or hearth then return end
+  if not ride or hearth then Nein(); return end
   local TV = ns.TRAVEL or { PATH = 1.2 }
   local speed = (ns.PlanSpeed and ns.PlanSpeed()) or 7
   local walk = (P.cont == G.cont) and (D(P, G) * (TV.PATH or 1.2) / speed) or math.huge
   if not (nv.total + AUTO_GAIN_S < walk) then
     if ns.TestLog then ns.TestLog("NAVI", ("Route Schritt weit weg (%s): mit Reise %d s, zu Fuss %d s, bleibt zu Fuss"):format(name, math.floor(nv.total), math.floor(math.min(walk, 99999)))) end
+    Nein()
     return
   end
   nv.zielSeite = true -- nicht als eigenes Ziel merken (kommt nach dem Einloggen nicht zurueck), Karten Knopf blendet nur aus
@@ -1856,11 +2342,48 @@ local function AutoRoute()
     walk == math.huge and "anderer Kontinent" or (math.floor(walk) .. " s"))) end
 end
 
+-- 1.5.00039b (A328 1, A330 2): AutoRoute als Coroutine. Je Bild hoechstens NAVI_AUTO.STEP_N Rechen Zaehler (siehe NaviAutoYield),
+-- im Kampf wird nicht weiter gerechnet (alle 0.5 s nachsehen). Laeuft schon eine, kein neuer Start. Ohne coroutine oder C_Timer
+-- wie bisher am Stueck. Die ms je Bild nur zur Anschauung im Test Log (NAVI_AUTO Zeile am Ende einer Rechnung)
+ns.NAVI_AUTO.STEP_N = ns.NAVI_AUTO.STEP_N or 300
+ns.NAVI_AUTO.WALK_N = ns.NAVI_AUTO.WALK_N or 300   -- 1.5.00040b: jede gerechnete Fussweg Strecke beendet das Bild (Sim rauchrc 00039b: bis 4.7 s, weil 15 Wege je Bild)
+function ns.NaviAutoStart(fn)
+  if ns.naviAutoCo then return end
+  if not (coroutine and C_Timer and C_Timer.After) then
+    local ok, err = pcall(fn)
+    if not ok and ns.TestLog then ns.TestLog("NAVI", "Route Navi Fehler: " .. tostring(err)) end
+    return
+  end
+  local co = coroutine.create(fn)
+  ns.naviAutoCo, ns.naviAutoN = co, 0
+  local bilder, maxMs = 0, 0
+  local function Step()
+    if ns.naviAutoCo ~= co then return end
+    if InCombatLockdown and InCombatLockdown() then C_Timer.After(0.5, Step); return end
+    local c0 = debugprofilestop and debugprofilestop()
+    local ok, err = coroutine.resume(co)
+    bilder = bilder + 1
+    if c0 then local d = debugprofilestop() - c0; if d > maxMs then maxMs = d end end
+    if not ok then
+      if ns.naviAutoCo == co then ns.naviAutoCo = nil end
+      if ns.TestLog then ns.TestLog("NAVI", "Route Navi Fehler: " .. tostring(err)) end
+      return
+    end
+    if coroutine.status(co) == "dead" then
+      if ns.naviAutoCo == co then ns.naviAutoCo = nil end
+      if ns.TestLog and bilder > 1 then ns.TestLog("NAVI_AUTO", ("AutoRoute gerechnet in %d Bildern, laengstes %d ms"):format(bilder, math.floor(maxMs + 0.5))) end
+    else
+      C_Timer.After(0, Step)
+    end
+  end
+  Step()
+end
+
 local hf = CreateFrame("Frame")
 ns.RegEv(hf, "PLAYER_LOGIN")
 hf:SetScript("OnEvent", function()
   ns.Ticker(1, function() pcall(Tick) end, true)
-  ns.Ticker(AUTO_EVERY_S, function() local ok, err = pcall(AutoRoute); if not ok and ns.TestLog then ns.TestLog("NAVI", "Route Navi Fehler: " .. tostring(err)) end end)
+  ns.Ticker(AUTO_EVERY_S, function() ns.NaviAutoStart(AutoRoute) end)   -- 1.5.00039b (A328 1): ueber mehrere Bilder
   -- gemerktes Navi nach dem Einloggen wieder aufbauen (Position und Flugpunkte brauchen ein paar Sekunden)
   if C_Timer then
     C_Timer.After(8, function()
@@ -1888,8 +2411,10 @@ hf:SetScript("OnEvent", function()
       local m, x, y, nm = CursorZonePos(self)
       if not m then ns.Print(TR"Navi: hier ist keine Zone, bitte auf eine Zone klicken."); return end
       pick = false
+      if ns.NaviPickCursor then ns.NaviPickCursor() end
       ns.NaviTo(m, x, y, nm)
+      if ns.MapButtonText then ns.MapButtonText() end
     end)
   end
-  if WorldMapFrame then WorldMapFrame:HookScript("OnHide", function() if pick then pick = false; if ns.MapButtonText then ns.MapButtonText() end end end) end
+  if WorldMapFrame then WorldMapFrame:HookScript("OnHide", function() if pick then pick = false; if ns.NaviPickCursor then ns.NaviPickCursor() end; if ns.MapButtonText then ns.MapButtonText() end end end) end
 end)

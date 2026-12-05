@@ -16,6 +16,13 @@ ns.RAID_KEYS = {
   ["Karazhan"] = true, ["Gruul's Lair"] = true, ["Magtheridon's Lair"] = true, ["Serpentshrine Cavern"] = true,
   ["Tempest Keep"] = true, ["The Eye"] = true, ["Hyjal Summit"] = true, ["Black Temple"] = true, ["Sunwell Plateau"] = true, ["Zul'Aman"] = true,
 }
+-- 1.5.00026 (A186, S 20:14): Raids gibt es in Forever noch nicht, Reiter grau (CharTab), bis
+-- ns.FOREVER_RAIDS bzw ns.FOREVER_BG true ist. Neue Forever Raids nur hier eintragen, ohne Code Umbau:
+-- { key = "Name englisch", name = TR"Name deutsch", min = 60, max = 60, map = UiMapId, x = 0.5, y = 0.5, ruf = FraktionsId, schluessel = ItemId }
+ns.FOREVER_RAIDS = ns.FOREVER_RAIDS or false
+-- S 21.11. 23:10: in Forever gibt es Schlachtfelder, Reiter an
+if ns.FOREVER_BG == nil then ns.FOREVER_BG = true end
+ns.FOREVER_RAID_DATEN = ns.FOREVER_RAID_DATEN or {}
 ns.RAID_NAMES = {
   ["Molten Core"] = TR"Geschmolzener Kern", ["Blackwing Lair"] = TR"Pechschwingenhort", ["Ruins of Ahn'Qiraj"] = "Ruinen von Ahn'Qiraj",
   ["Temple of Ahn'Qiraj"] = "Tempel von Ahn'Qiraj", ["Onyxia's Lair"] = "Onyxias Hort",
@@ -271,6 +278,11 @@ end
 -- 1.3q: Questlevel und Mindestlevel, fuer Quests ohne Questie Eintrag aus der Korrektur. Gibt ok, ql, rl wie pcall
 local function QLv(qid)
   local ok, ql, rl = pcall(QLib.GetEffectiveQuestLevel, qid)
+  -- 1.5.00014 (A108 4): ohne requiredLevel wie in der Route (Questlevel minus 4)
+  if ok and ns.RL_FALLBACK ~= false then
+    ql, rl = tonumber(ql), tonumber(rl)
+    if ql and ql > 0 and (not rl or rl <= 0) then rl = math.max(1, ql - (tonumber(ns.RL_FALLBACK_N) or 4)) end
+  end
   if ok and ql then return ok, ql, rl end
   local fq = ns.DKMissQuest and ns.DKMissQuest(qid, false)
   if fq and fq.level then return true, fq.level, fq.min or fq.level end
@@ -498,6 +510,15 @@ function ns.BuildDungeonIndex(done)
         table.remove(list, k)
       end
     end
+    -- 1.5.00026 (A186): Forever Raids aus der Tabelle oben dazu (nur wenn noch nicht von Questie da)
+    for _, e in ipairs(ns.FOREVER_RAID_DATEN or {}) do
+      local have = false
+      for _, d in ipairs(raids) do if d.key == e.key then have = true; break end end
+      if not have and e.key then
+        table.insert(raids, { key = e.key, name = e.name or e.key, min = e.min or 60, max = e.max or 60, areas = {}, quests = {}, raid = true,
+          entrance = e.map and { e.map, e.x or 0.5, e.y or 0.5 } or nil, ruf = e.ruf, schluessel = e.schluessel, vorOrt = e.info })
+      end
+    end
     ns.raids = raids
     local both = {}
     for _, d in ipairs(list) do table.insert(both, d) end
@@ -549,6 +570,11 @@ local function InLog(qid)
   if C_QuestLog and C_QuestLog.GetLogIndexForQuestID then
     local ok, i = pcall(C_QuestLog.GetLogIndexForQuestID, qid)
     if ok and i and i > 0 then return true end
+  end
+  -- 1.5.00020 (M41 nochmal, S: Tour flog nach Donnerfels, Quest schon im Log): auch IsOnQuest fragen
+  if C_QuestLog and C_QuestLog.IsOnQuest then
+    local ok, v = pcall(C_QuestLog.IsOnQuest, qid)
+    if ok and v then return true end
   end
   return false
 end
@@ -853,6 +879,7 @@ function ns.DungeonQuestInfo(qid)
   local gName, gZone = Who(by)
   local fName, fZone = Who(fin)
   local gm, gx, gy = Where(by)
+  local em, ex, ey = Where(fin)   -- 1.5.00009 (M91): Ort der Abgabe fuer den Karte Knopf
   -- 1.3q: Geber aus der Korrektur (nur wenn Questie keinen hat)
   local kn, km, kx, ky, kin = DKGiverOf(qid, by)
   local gZoneText
@@ -869,7 +896,7 @@ function ns.DungeonQuestInfo(qid)
   return {
     id = qid, name = Q(qid, "name") or (TR"Quest " .. qid), level = okL and ql or 0, req = okL and rl or 0,
     st = st, stText = stText, giver = gName, giverZone = gZoneText or (gZone and ns.ZoneName(gZone)), ender = fName, enderZone = fZone and ns.ZoneName(fZone),
-    gm = gm, gx = gx, gy = gy, chain = cnames, text = type(text) == "string" and text or nil,
+    gm = gm, gx = gx, gy = gy, em = em, ex = ex, ey = ey, chain = cnames, text = type(text) == "string" and text or nil,
   }
 end
 
@@ -993,6 +1020,54 @@ local function DungCanTake(qid)
   return true
 end
 
+-- 1.5.00012 (A093 5): Flug Zeit zwischen zwei Knoten der Dungeon Route (Sekunden oder nil). Billig gerechnet: je Knoten
+-- einmal die 3 naechsten bekannten Flugmeister mit Laufweg, je Paar nur noch Flugzeit nachschlagen (wie Travel.lua FlyBest)
+local V11F = ns.DUNG_F or {}
+ns.DUNG_F = V11F
+function V11F.P(a) return { cont = a.c, wx = a.wx, wy = a.wy, map = a.map, x = a.x, y = a.y } end
+function V11F.Reset()
+  V11F.fps = {}
+  if ns.db and ns.db.useFlights == false then return end
+  for _, f in ipairs(ns.KnownFlightMasters and ns.KnownFlightMasters() or {}) do
+    local c, wx, wy
+    if ns.MapWorld and f.map then c, wx, wy = ns.MapWorld(f.map, f.x, f.y) end
+    if c then V11F.fps[#V11F.fps + 1] = { id = f.id, c = c, wx = wx, wy = wy, map = f.map, x = f.x, y = f.y } end
+  end
+end
+function V11F.Near(a)
+  if a._fp then return a._fp end
+  local t = {}
+  for _, f in ipairs(V11F.fps or {}) do
+    if f.c == a.c then
+      t[#t + 1] = { f = f, d = math.sqrt((a.wx - f.wx) ^ 2 + (a.wy - f.wy) ^ 2) }
+    end
+  end
+  table.sort(t, function(x, y) return x.d < y.d end)
+  for i = #t, 4, -1 do t[i] = nil end
+  for _, x in ipairs(t) do x.d = (ns.WalkYards and ns.WalkYards(a, x.f)) or x.d * 1.2 end
+  a._fp = t
+  return t
+end
+function V11F.Fly(a, b, speed)
+  if not (a and b and a.c and a.c == b.c and a.wx and b.wx and V11F.fps and #V11F.fps > 1) then return end
+  if math.sqrt((a.wx - b.wx) ^ 2 + (a.wy - b.wy) ^ 2) * 1.2 < 400 then return end
+  speed = speed or ns.speed or 7
+  local best
+  for _, x in ipairs(V11F.Near(a)) do
+    for _, y in ipairs(V11F.Near(b)) do
+      if x.f.id ~= y.f.id then
+        local air = ns.FlightTime and ns.FlightTime(x.f.id, y.f.id)
+        local tx = (not air) and ns.TaxiTime and ns.TaxiTime(x.f.id, y.f.id)
+        if air or tx ~= false then
+          local fly = air or tx or (math.sqrt((x.f.wx - y.f.wx) ^ 2 + (x.f.wy - y.f.wy) ^ 2) * 1.15 / 32)
+          local tt = x.d / speed + fly + 25 + y.d / speed
+          if not best or tt < best then best = tt end
+        end
+      end
+    end
+  end
+  return best
+end
 function ns.DungeonRoute(d)
   local tools = ns.OptTools and ns.OptTools()
   if not tools or not d.entrance then return nil, TR"keine Daten" end
@@ -1188,9 +1263,14 @@ function ns.DungeonRoute(d)
       return y or 4000
     end
     -- 19.24 (Sascha Teil 1 Punkt 4): Laufweg ueber das Netz wie in der Route
-    return (ns.WalkYards and ns.WalkYards(a, b)) or math.sqrt((a.wx - b.wx) ^ 2 + (a.wy - b.wy) ^ 2) * 1.2
+    local w = (ns.WalkYards and ns.WalkYards(a, b)) or math.sqrt((a.wx - b.wx) ^ 2 + (a.wy - b.wy) ^ 2) * 1.2
+    -- 1.5.00012 (A093 5): Flug zaehlt mit, wie in der Leveling Route (ab 400 yd Luftlinie, ns.DUNG_FLUG = false = alt)
+    local ft = ns.DUNG_FLUG ~= false and V11F.Fly(a, b, speed)
+    if ft and ft * speed < w then return ft * speed end
+    return w
   end
   local done, order = {}, {}
+  if ns.DUNG_FLUG ~= false then V11F.Reset() else V11F.fps = nil end
   local cur = { c = pc, wx = pwx, wy = pwy, map = mapID, x = px, y = py }
   local left = #nodes
   -- 1.3zu (P122, S Bild 23:22 Kloster aus Orgrimmar: Zeppelin UC, Annehmen, Zeppelin Org, Donnerfels, Zeppelin UC): erst alles,
@@ -1234,6 +1314,65 @@ function ns.DungeonRoute(d)
     left = left - 1
   end
 
+  -- 1.5.00021 (A129 d, beurteilung_routen 2: Reihenfolge nur gierig): danach einzelne Schritte an eine bessere Stelle
+  -- schieben, solange Vorgaenger davor und Nachfolger danach bleiben (Or Opt). Schalter ns.DUNG_OPT = false = alt.
+  -- Nur bis DUNG_OPT_N Schritte (Weg Rechnung je Paar), Abstaende einmal gemerkt
+  if ns.DUNG_OPT ~= false and #order > 3 and #order <= (ns.DUNG_OPT_N or 30) then
+    local start0 = { c = pc, wx = pwx, wy = pwy, map = mapID, x = px, y = py }
+    local memo = {}
+    local function D(a, b)
+      if not b then return 0 end
+      local ma = memo[a]; if not ma then ma = {}; memo[a] = ma end
+      local v = ma[b]
+      if not v then v = Dist(a, b); ma[b] = v end
+      return v
+    end
+    local succ = {}
+    for _, n in ipairs(order) do for _, p in ipairs(n.preds) do succ[p] = succ[p] or {}; table.insert(succ[p], n) end end
+    local function Cost()
+      local c, pr = 0, start0
+      for _, n in ipairs(order) do c = c + D(pr, n); pr = n end
+      return c
+    end
+    local c0 = Cost()
+    local moved, round = 0, 0
+    local better = true
+    while better and round < 4 do
+      better, round = false, round + 1
+      for i = 1, #order do
+        local n = order[i]
+        local a, b = order[i - 1] or start0, order[i + 1]
+        local gain = D(a, n) + D(n, b) - (b and D(a, b) or 0)
+        -- erlaubter Bereich: nach dem letzten Vorgaenger, vor dem ersten Nachfolger
+        local pos = {}
+        for k, m in ipairs(order) do pos[m] = k end
+        local lo, hi = 1, #order
+        for _, p in ipairs(n.preds) do if pos[p] and pos[p] + 1 > lo then lo = pos[p] + 1 end end
+        for _, q in ipairs(succ[n] or {}) do if pos[q] and pos[q] - 1 < hi then hi = pos[q] - 1 end end
+        local bestJ, bestC
+        for j = lo, hi do
+          if j ~= i then
+            -- Stelle j in der Liste ohne n: zwischen x und y
+            local x, y
+            if j < i then x, y = order[j - 1] or start0, order[j] else x, y = order[j], order[j + 1] end
+            if x ~= n and y ~= n then
+              local c = D(x, n) + D(n, y) - (y and D(x, y) or 0)
+              if c < gain - 20 and (not bestC or c < bestC) then bestJ, bestC = j, c end
+            end
+          end
+        end
+        if bestJ then
+          table.remove(order, i)
+          table.insert(order, bestJ, n)
+          moved, better = moved + 1, true
+        end
+      end
+    end
+    if moved > 0 then
+      DungLogOnce(d.name, "opt", ("%s: Reihenfolge verbessert, %d Schritte verschoben, Weg %d auf %d yd"):format(tostring(d.name), moved, math.floor(c0), math.floor(Cost())))
+    end
+  end
+
   -- Schritte bauen, gleiche Orte zusammenfassen
   local steps, t, prev = {}, 0, { c = pc, wx = pwx, wy = pwy }
   local last
@@ -1249,6 +1388,22 @@ function ns.DungeonRoute(d)
           acts = { { k = "R", link = l.id, li = l.idx, side = side, kind = kind, quest = toName, dest = toName, from = fromName,
             toMap = to.map, toX = to.x, toY = to.y, toCont = to.cont, cross = true } } })
         last = nil
+      end
+    end
+    -- 1.5.00012 (A093 5): Flug auf dem gleichen Kontinent als eigener Schritt am Flugmeister (wie in der Leveling Route)
+    if ns.DUNG_FLUG ~= false and prev.c and n.c and prev.c == n.c and ns.TravelBest and ns.TravelDesc then
+      local ft = V11F.Fly(prev, n, speed)
+      local w = (ns.WalkYards and ns.WalkYards(prev, n)) or math.sqrt((prev.wx - n.wx) ^ 2 + (prev.wy - n.wy) ^ 2) * 1.2
+      if ft and ft * speed < w then
+        local okT, tt, from, to, l, side = pcall(ns.TravelBest, V11F.P(prev), V11F.P(n), speed)
+        if okT and tt and from and to and l then
+          local kind, fromName, toName = ns.TravelDesc(l, side, from, to)
+          table.insert(steps, { map = from.map, x = from.x, y = from.y, t = t, lvl = L, travel = true,
+            acts = { { k = "R", link = l.id, li = l.idx, side = side, kind = kind, quest = toName, dest = toName, from = fromName,
+              toMap = to.map, toX = to.x, toY = to.y, toCont = to.cont, cross = false, spell = to.spell } } })
+          last = nil
+          V11F.nFly = (V11F.nFly or 0) + 1
+        end
       end
     end
     t = t + Dist(prev, n) / speed + n.dur
@@ -1271,14 +1426,30 @@ function ns.DungeonRoute(d)
     end
     prev = n
   end
+  -- 1.5.00012 (A093 5): Rueckkehr in die Leveling Route. Weg vom letzten Schritt zum gemerkten Schritt der Leveling Route
+  -- zaehlt in die Zeit (info.back), die Leveling Route geht danach dort weiter (ProfileBackToLevel)
+  local back = 0
+  if ns.DUNG_FLUG ~= false and prev and prev.c then
+    local db = ns.db
+    local lo = (db and db.profiles and db.profiles.level and db.profiles.level.opt) or (db and db.opt and not db.opt.extra and db.opt) or nil
+    local ls = lo and lo.steps and lo.steps[lo.idx or 1]
+    local lc, lwx, lwy
+    if ls and ls.map and ns.MapWorld then lc, lwx, lwy = ns.MapWorld(ls.map, ls.x or 0.5, ls.y or 0.5) end
+    if lc then
+      local okB, yd = pcall(Dist, prev, { c = lc, wx = lwx, wy = lwy, map = ls.map, x = ls.x, y = ls.y })
+      if okB and yd then back = yd / speed; t = t + back end
+    end
+  end
   for _, s in ipairs(steps) do s.c, s.wx, s.wy = nil, nil, nil end
   if ns.TestLog then
+    DungLogOnce(d.name, "flug", ("%s: Fluege %d, Rueckkehr zur Leveling Route %d s"):format(tostring(d.name), V11F.nFly or 0, math.floor(back)))
+    V11F.nFly = 0
     local kc = {}
     for _, n in ipairs(order) do kc[n.kind] = (kc[n.kind] or 0) + 1 end
     DungLogOnce(d.name, "sum", ("%s: %d Schritte, Annehmen %d, Eingang %d, Ziele draussen %d, Abgaben %d (Knoten %d, in Reihenfolge %d)"):format(
       tostring(d.name), #steps, kc.A or 0, kc.D or 0, kc.O or 0, kc.T or 0, #nodes, #order))
   end
-  return steps, { title = TR"Dungeon: " .. d.name, quests = count, sec = t, target = d.max }
+  return steps, { title = TR"Dungeon: " .. d.name, quests = count, sec = t, target = d.max, back = back }
 end
 
 -- Route als Text
@@ -1328,7 +1499,57 @@ function ns.ShowTempPin(map, x, y, name)
     pcall(WorldMapFrame.SetMapID, WorldMapFrame, map)
   end
   if ns.Draw then ns.Draw() end
+  -- 1.5.00021 (A132 1, S 00:39: Markierung sehr unauffaellig): dazu ein grosser pulsierender Ring mit Namen auf der Karte
+  if ns.TEMP_PIN_RING ~= false then pcall(ns.TempPinRing, map, x, y, name) end
   if ns.TestLog then ns.TestLog("KARTE", ("Punkt gezeigt: %s Karte %s %.3f,%.3f"):format(tostring(name), tostring(map), x, y)) end
+end
+
+-- Ring auf der Weltkarte: liegt auf der Karten Flaeche (zoomt mit), nur sichtbar wenn die Karte diese Zone zeigt
+local ring
+function ns.TempPinRing(map, x, y, name)
+  local sc = WorldMapFrame and WorldMapFrame.ScrollContainer
+  local canvas = sc and sc.Child
+  if not canvas then return end
+  if not ring then
+    ring = CreateFrame("Frame", nil, canvas)
+    ring:SetSize(96, 96)
+    ring:SetFrameStrata("HIGH")
+    ring.glow = ring:CreateTexture(nil, "OVERLAY")
+    ring.glow:SetAllPoints(); ring.glow:SetTexture("Interface\\Cooldown\\star4"); ring.glow:SetBlendMode("ADD")
+    ring.glow:SetVertexColor(1, 0.85, 0.1, 1)
+    ring.dot = ring:CreateTexture(nil, "OVERLAY", nil, 2)
+    ring.dot:SetSize(28, 28); ring.dot:SetPoint("CENTER")
+    ring.dot:SetTexture("Interface\\TargetingFrame\\UI-RaidTargetingIcon_1")
+    ring.txt = ring:CreateFontString(nil, "OVERLAY", ns.FontName and ns.FontName("GameFontNormalLarge") or "GameFontNormalLarge")
+    ring.txt:SetPoint("TOP", ring, "BOTTOM", 0, 6); ring.txt:SetTextColor(1, 0.85, 0.1)
+    ring.txt:SetShadowOffset(2, -2)
+    local ag = ring:CreateAnimationGroup()
+    ag:SetLooping("BOUNCE")
+    local sca = ag:CreateAnimation("Scale")
+    if sca.SetScaleFrom then sca:SetScaleFrom(0.7, 0.7); sca:SetScaleTo(1.3, 1.3) elseif sca.SetScale then sca:SetScale(1.6, 1.6) end
+    sca:SetDuration(0.7)
+    local al = ag:CreateAnimation("Alpha")
+    if al.SetFromAlpha then al:SetFromAlpha(1); al:SetToAlpha(0.45) end
+    al:SetDuration(0.7)
+    ring.ag = ag
+    ring:SetScript("OnUpdate", function(self, el)
+      self.t = (self.t or 0) + el
+      if self.t < 0.25 then return end
+      self.t = 0
+      local p = ns.tempPin
+      local show = p and WorldMapFrame:IsShown() and WorldMapFrame.GetMapID and WorldMapFrame:GetMapID() == p.map
+      if not show then self.glow:Hide(); self.dot:Hide(); self.txt:Hide(); if not p then self:Hide() end; return end
+      local w, h = canvas:GetWidth(), canvas:GetHeight()
+      local sc0 = 1 / math.max(0.2, canvas:GetEffectiveScale() / UIParent:GetEffectiveScale())
+      self:SetScale(sc0)
+      self:ClearAllPoints(); self:SetPoint("CENTER", canvas, "TOPLEFT", p.x * w / sc0, -p.y * h / sc0)
+      self.glow:Show(); self.dot:Show(); self.txt:Show()
+    end)
+  end
+  ring.txt:SetText(name or "")
+  ring.t = 1
+  ring:Show()
+  if ring.ag and not ring.ag:IsPlaying() then ring.ag:Play() end
 end
 
 -- 1.4i (P160 Punkt 2, S: "eine Angabe wie lange die Questreihe gehen koennte"): grobe Dauer einer Kette, nur offene
@@ -1353,3 +1574,31 @@ function ns.ChainEstimate(chain)
   end
   return n > 0 and total or nil, n
 end
+
+-- 1.5.00012 (A093 4, Sim Szenario Dungeon Route): Dungeon Route ohne Fenster starten, fuer Sim und Test.
+-- /klgdung <Name oder Teil> laedt die Route wie der Knopf "Route folgen". Log DUNG "Start: ..."
+function ns.DungeonRouteStart(name)
+  name = type(name) == "string" and name:lower():gsub("^%s+", ""):gsub("%s+$", "") or ""
+  if name == "" then ns.Print(TR"Dungeon Name fehlt: /klgdung <Name>"); return false end
+  -- Index noch nicht gebaut (laeuft in Stuecken): erst bauen, dann nochmal
+  if not ns.dungeons and ns.BuildDungeonIndex then
+    ns.BuildDungeonIndex(function() if ns.dungeons then ns.DungeonRouteStart(name) end end)
+    return false
+  end
+  local hit
+  for _, d in ipairs(ns.dungeons or {}) do
+    local nm = tostring(d.name or ""):lower()
+    if nm == name then hit = d; break end
+    if not hit and nm:find(name, 1, true) then hit = d end
+  end
+  if not hit then ns.Print(TR"Kein Dungeon gefunden: " .. name); return false end
+  local steps, info = ns.DungeonRoute(hit)
+  if not steps then ns.Print(TR"Keine Route: " .. tostring(info)); return false end
+  info.dungeonRoute = true
+  ns.OptLoad(steps, info)
+  ns.db.opt.dungeonRoute, ns.db.opt.dungeonName = true, hit.name
+  if ns.TestLog then ns.TestLog("DUNG", ("Start: %s, %d Schritte, %d s, Rueckkehr %d s"):format(tostring(hit.name), #steps, math.floor(info.sec or 0), math.floor(info.back or 0))) end
+  return true
+end
+SLASH_KLGDUNG1 = "/klgdung"
+SlashCmdList.KLGDUNG = function(msg) ns.DungeonRouteStart(msg) end

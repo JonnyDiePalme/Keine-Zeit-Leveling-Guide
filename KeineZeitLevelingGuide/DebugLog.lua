@@ -23,16 +23,19 @@ ns.LOG_BETA = BETA
 -- Ausgeduennte Zeilen stehen je Sitzung in LOG.sess[si].gone (Folge Nummern), damit die Auswertung die Luecken kennt.
 local MAXL = 60000
 local KEEP_H = 48
+-- 1.5.00040 (A331 12): fuer den Durchlauf 1 bis 20 kann das Test Addon die Zeit Grenze hoeher setzen (KZLG_TEST.logKeepH, Stunden)
+local function KeepH() local kt = rawget(_G, "KZLG_TEST"); local v = type(kt) == "table" and tonumber(kt.logKeepH); return v or KEEP_H end
 local MAXB = 9000000 -- alle Zeilen zusammen (Datei bis etwa 9 MB, Ladezeit im LT ansehen)
-local THIN = { POS = true, BUFFS = true, GPS = true, MARKE = true, ZIELKNOPF = true }
+local THIN = { POS = true, BUFFS = true, GPS = true, MARKE = true, ZIELKNOPF = true, SPUR = true, HOEHE = true, TESTBAUM = true }   -- 1.5.00040 (A331 12): SPUR, HOEHE, TESTBAUM zuerst ausduennen
 local BIG_HINT_LINES = 30000 -- ab so vielen Zeilen seit dem Einloggen ein Hinweis (/reload sichert)
 local LINE_OVH = 12 -- so viel schreibt das Spiel pro Zeile dazu ("...", -- [123])
 local MAXLEN = 700 -- eine Zeile hoechstens so lang
 -- pro Sitzung hoechstens so viele Zeilen je Art, der Rest wird nur gezaehlt (steht am Ende in der Zusammenfassung)
-local CAP = { HINWEIS = 400, RECHNER = 600, PFEIL = 600, QUEST = 1200, NPC = 300, ZONE = 300, RUCKLER = 80, FEHLER = 450,
+local CAP = { ZEIT_AUFRUF = 300, HINWEIS = 400, RECHNER = 600, PFEIL = 600, QUEST = 1200, NPC = 300, ZONE = 300, RUCKLER = 80, FEHLER = 450,
   BLOCKIERT = 40, GPS = 60, BUFFS = 80, ROUTE = 300, RECHNEN = 500, PLAN = 200, SCHRITT = 2500, GRIND = 300, REISE = 400,
   TOD = 120, NACHRICHT = 120, PROFIL = 100, GRUPPE = 100, LANGSAM = 100, HAENGT = 200, STAND = 400, UNTERWEGS = 200,
-  EINSTELLUNG = 300, FENSTER = 600, DARSTELLUNG = 100, POS = 1200 }
+  EINSTELLUNG = 300, FENSTER = 600, DARSTELLUNG = 100, POS = 1200,
+  NAVI_WEG = 300, FLUGM = 150, HOEHE = 400 }   -- 1.5.00002 (M80, M82), 1.5.00003 (M77)
 local capN, capDrop = {}, {}
 -- v11e (P34): Fehler je Art einmal mit Stack, dann gezaehlt
 local ERRS = {}
@@ -167,7 +170,7 @@ local function Trim()
   -- 1. ganze alte Sitzungen
   do
     local old = {}
-    for si, se in pairs(LOG.sess or {}) do if si ~= SI and (se.t or now) < now - KEEP_H * 3600 then old[si] = true end end
+    for si, se in pairs(LOG.sess or {}) do if si ~= SI and (se.t or now) < now - KeepH() * 3600 then old[si] = true end end
     if next(old) then Rebuild(function(_, si) return si and old[si] end) end
   end
   -- 2. Takt Zeilen alter Sitzungen ausduennen
@@ -226,8 +229,14 @@ local function NewSession()
   if not tk then while not Step() do end end
 end
 
+-- 1.5.00021 (A142 A145): Messlauf Log schlank. ns.LOG_MESS = true laesst die Kategorien aus ns.LOG_MESS_WEG weg (viele
+-- Zeilen, fuer laeufe.csv nicht noetig). RECHNEN, SCHRITT, STAT, TOD, FEHLER, FLUG_PLAN, STAERKE, PLAN bleiben. Liste aenderbar
+ns.LOG_MESS_WEG = ns.LOG_MESS_WEG or { NAVI = true, NAVI_WEG = true, PFEIL = true, FENSTER = true, KNOPF = true, KARTE = true,
+  BILD = true, EINSTELLUNG = true, CHAT = true, BERUFE = true, BERUF_HAKEN = true, DUNGEON = true, DUNG = true, DUNG_EXTRA = true,
+  ATTWHY = true, TRACE = true, TESTBAUM = true, MIGRATION = true, ITEMSTART = true, GOLD = true, DATEN = true, QUESTIE = true }
 local function L(cat, msg)
   if not On() then return end
+  if ns.LOG_MESS and ns.LOG_MESS_WEG[cat] then return end
   local c = CAP[cat]
   if c then
     local n = (capN[cat] or 0) + 1
@@ -250,10 +259,13 @@ local function L(cat, msg)
   -- 1.4zzi (K 20:36, S Log 20:02: LogCrypt "script ran too long" 2x, Takt Spitzen 680 ms): viele Zeilen in einem Bild
   -- (Zusammenfassungen) wurden alle sofort verschluesselt. Jetzt hoechstens SEALQ.MS ms pro Bild, der Rest kommt der
   -- Reihe nach in den naechsten Bildern. Beim Ausloggen alles sofort
+  -- 1.5.00038 (A327, S 26.11. 19:21: LogCrypt.lua:112 "script ran too long" aus dem 1 s Tick ueber Route.lua:222): die
+  -- erste Zeile im Bild wurde noch sofort verschluesselt, mitten im Takt, der schon viel rechnet. Jetzt geht jede Zeile in die
+  -- Schlange und wird im naechsten Bild verschluesselt (hoechstens Q.MS ms je Bild). Sofort nur noch beim Ausloggen (Q.all)
   local Q = ns.LOG_SEALQ
   local now = GetTime()
   if Q.frame ~= now then Q.frame, Q.spent = now, 0 end
-  if not Q.all and (Q.h <= #Q.q or Q.spent > Q.MS) then
+  if not Q.all and C_Timer then
     Q.q[#Q.q + 1] = { cat, plain }
     if not Q.busy then Q.busy = true; C_Timer.After(0, ns.LogSealPump) end
     return
@@ -354,7 +366,13 @@ local function StepInfo()
   if not (opt and opt.steps) then return nil end
   local idx = opt.idx or 1
   local s = opt.steps[idx]
-  if not s then return idx, TR"Route fertig", nil end
+  -- 1.5.00041h (A371 2): zwischen zwei Abschnitten "Abschnitt fertig" im Log, "Route fertig" nur am echten Ende
+  if not s then
+    if ns.PlanActive and ns.PlanActive() and not (ns.OptSpecial and ns.OptSpecial(db.opt)) and (UnitLevel("player") or 1) < (ns.MAXLVL or 60) then
+      return idx, TR"Abschnitt fertig, der nächste wird berechnet ...", nil
+    end
+    return idx, TR"Route fertig", nil
+  end
   local ok, txt = pcall(ns.OptStepText or function() return "?" end, s)
   return idx, ok and txt or "?", s
 end
@@ -593,6 +611,9 @@ end
 local uiTick = 0
 
 ns.LOG_SPUR = { ON = true, EVERY_S = 2.5 }
+-- 1.5.00003 (M77, Ka Plan Hoehe aus dem Log): Fall Anfang und Ende (Dauer, Leben vorher und nachher), Schwimmen an und aus.
+-- Ort steht vorne in jeder Zeile, damit legt das Gelaende Werkzeug die Stellen auf die Hoehen (Klippen, Wasser, Haenger)
+ns.LOG_HOEHE = { ON = true, MIN_FALL_S = 1 }
 local function Tick()
   if not On() then return end
   local db = ns.db
@@ -611,6 +632,28 @@ local function Tick()
       L("POS", ("Tempo %.1f, beritten %d, schwimmt %d, Geist %d, Flug %d"):format(spd or 0, B(IsMounted), B(IsSwimming),
         B(UnitIsGhost, "player"), B(UnitOnTaxi, "player")))
     end
+    local LH = ns.LOG_HOEHE
+    if LH.ON and ns.worldReady then
+      local U = ns.Api.U
+      local fall = IsFalling and U(IsFalling) and true or false
+      local swim = IsSwimming and U(IsSwimming) and true or false
+      local P = ns.Plain or function(v) return v end
+      local hp = UnitHealth and tonumber(P(UnitHealth("player"))) or 0
+      if fall and not last.fallT then
+        last.fallT, last.fallHp = now, hp
+      elseif not fall and last.fallT then
+        local dur = now - last.fallT
+        if dur >= LH.MIN_FALL_S then
+          local mx = UnitHealthMax and tonumber(P(UnitHealthMax("player"))) or 0
+          L("HOEHE", ("Fall Ende nach %.1f s, Leben %d auf %d von %d%s"):format(dur, last.fallHp or 0, hp or 0, mx or 0, (hp or 0) < (last.fallHp or 0) and ", Fall Schaden" or ""))
+        end
+        last.fallT, last.fallHp = nil, nil
+      end
+      if swim ~= (last.swim or false) then
+        if last.swim ~= nil then L("HOEHE", swim and "Schwimmen an" or "Schwimmen aus") end
+        last.swim = swim
+      end
+    end
     -- 1.4zzh (P212 Punkt 3, Ka FRA 10:30): Laufspur fuer das Karten Tool. Alle SPUR.EVERY_S Sekunden, solange du dich zu Fuss
     -- oder beritten bewegst (nicht Flug, nicht Ladebild). Ort steht vorne in der Zeile, dazu Tempo, beritten, schwimmt.
     -- Gelernt (db.walk, db.walkDir) hat nur Felder und Richtung ohne Reihenfolge, die Spur hat die Reihenfolge
@@ -625,6 +668,11 @@ local function Tick()
       end
     end
   end
+  -- 1.5.00013 (A104 2): Zeit je Teil vom Log Takt (Position, Fenster, Route, Rest), Zeile LEISTUNG "Log Takt Teile"
+  local TP = ns.logTickPart or { 0, 0, 0, 0, 0, 0, 0, 0 }
+  ns.logTickPart = TP
+  local tA = tStart and debugprofilestop()
+  local kA = collectgarbage("count")
   uiTick = uiTick + 1
   if uiTick % 2 == 0 then local okU, eU = pcall(WatchUI); if not okU then L("FEHLER", "Log Fenster: " .. tostring(eU)) end end
   -- neue Meldungen vom Optimierer
@@ -665,6 +713,8 @@ local function Tick()
     last.up = Upcoming(opt)
   end
   last.openN, last.upIdx = openNow, opt and (opt.idx or 1) or nil
+  local tC = tStart and debugprofilestop()
+  local kC = collectgarbage("count")
   -- Profil gewechselt (Leveling oder Tour)
   local pc = db.profileCur or "level"
   if pc ~= last.prof then
@@ -791,15 +841,15 @@ local function Tick()
       -- 1.4zzj (Pr BER 20:58 und 23:00: Takt Spitzen 674, 685, 890 ms immer zur halben Stunde = genau dieses Aufraeumen und
       -- Messen): nur noch wenn du stehst (ns.stillFor ab 20 s) und nicht im Kampf, sonst beim naechsten 5 Min Takt nochmal
       local ruhig = (ns.stillFor or 0) >= 20 and not (InCombatLockdown and InCombatLockdown()) and not (UnitAffectingCombat and ns.Api.U(UnitAffectingCombat, "player"))
-      if ruhig and (not W.gcAt or now - W.gcAt > 1800) then
+      -- 1.5.00009 (A084, S Log Ruckler 835 ms): kein volles collectgarbage mehr (das Spiel raeumt selbst auf) und
+      -- UpdateAddOnMemoryUsage nur einmal je 60 Min. "nach" bleibt leer (nichts mehr aufgeraeumt)
+      if ruhig and (not W.gcAt or now - W.gcAt > 3600) then
         W.gcAt = now
         local up = (C_AddOns and C_AddOns.UpdateAddOnMemoryUsage) or UpdateAddOnMemoryUsage
         local get = (C_AddOns and C_AddOns.GetAddOnMemoryUsage) or GetAddOnMemoryUsage
         if up and get then
           pcall(up); local ok1, a = pcall(get, ADDON)
-          collectgarbage("collect")
-          pcall(up); local ok2, b = pcall(get, ADDON)
-          addon, after = ok1 and math.floor(a or 0) or "-", ok2 and math.floor(b or 0) or "-"
+          addon, after = ok1 and math.floor(a or 0) or "-", "-"
           luaG = math.floor(collectgarbage("count"))
         end
       elseif not ruhig and not (InCombatLockdown and InCombatLockdown()) and now - (W.gcAt or W.memAt or 0) > 3600 and now - (W.memAt or 0) > 3600 then
@@ -834,9 +884,12 @@ local function Tick()
       end
       table.sort(open)
       local tk = ns.TickerCount and ns.TickerCount() or "-"
+      -- 1.5.00003 (LANGSAM DebugLog Takt alle 5 Min, S Log 002655): Rahmen nur jede 12. Zeile zaehlen (ca stuendlich)
+      W.rN = ((W.rN or 0) % 12) + 1
+      if W.rN == 1 or not W.rahmen then W.rahmen = Cnt(_G.TaurenRouteBig) end
       L("LEISTUNG", ("Lua %d KB (Zuwachs %s KB in 5 Min), Addon %s KB, nach Aufraeumen %s KB (Lua %s KB), CPU %s, Takt %.2f ms (hoechstens %.1f), %d fps, Ticker %s, Rahmen gross %d, offen %s"):format(
         lua0, W.lua and tostring(lua0 - W.lua) or "-", tostring(addon), tostring(after), tostring(luaG), cpu, tickN > 0 and tickMs / tickN or 0, tickMax,
-        math.floor(GetFramerate() or 0), tostring(tk), Cnt(_G.TaurenRouteBig), #open > 0 and table.concat(open, ",") or "-"))
+        math.floor(GetFramerate() or 0), tostring(tk), W.rahmen or 0, #open > 0 and table.concat(open, ",") or "-"))
       W.lua = (luaG ~= "-") and luaG or lua0
     end)
     tickMs, tickN, tickMax = 0, 0, 0
@@ -849,6 +902,22 @@ local function Tick()
       ns.slowCount = {}
     end
     -- 1.4zzn (K 06:15 Punkt 1): die 15 teuersten Takt Stellen der letzten 5 Min, ms je Minute und Aufrufe, dazu Ruhe ja/nein
+    do
+      local TP = ns.logTickPart
+      if TP and TP[4] > 0 then
+        L("LEISTUNG", ("Log Takt Teile (ms je Min): Position %.1f, Fenster und Route %.1f, Schritt und Rest %.1f | KB je Min: Fenster und Route %.0f, Schritt und Rest %.0f | %d Takte"):format(TP[1] / 5, TP[2] / 5, TP[3] / 5, TP[5] / 5, TP[6] / 5, TP[4]))
+        ns.logTickPart = { 0, 0, 0, 0, 0, 0, 0, 0 }
+      end
+    end
+    -- 1.5.00013 (A104 2): neuer Speicher je Takt Stelle (KB je Min), vor dem Zuruecksetzen der Zeiten
+    if ns.TickMemTop then
+      local mt = ns.TickMemTop(10)
+      if #mt > 0 then
+        local t, sum = {}, 0
+        for _, e in ipairs(mt) do sum = sum + e[2]; t[#t + 1] = ("%s %.0f/%d"):format(e[1], e[2] / 5, e[3]) end
+        L("LEISTUNG", ("Speicher teuerste (KB je Min/Aufrufe): %s | Summe %.0f KB je Min"):format(table.concat(t, ", "), sum / 5))
+      end
+    end
     if ns.TickProfTop then
       local top = ns.TickProfTop(15, true)
       if #top > 0 then
@@ -889,9 +958,16 @@ local function Tick()
     end
   end
   if tStart then
-    local ms = debugprofilestop() - tStart
+    local tE = debugprofilestop()
+    local ms = tE - tStart
     tickMs, tickN = tickMs + ms, tickN + 1
     if ms > tickMax then tickMax = ms end
+    if tA and tC then
+      local kE = collectgarbage("count")
+      TP[1], TP[2], TP[3] = TP[1] + (tA - tStart), TP[2] + (tC - tA), TP[3] + (tE - tC)
+      TP[5], TP[6] = TP[5] + math.max(0, kC - kA), TP[6] + math.max(0, kE - kC)
+      TP[4] = TP[4] + 1
+    end
   end
 end
 
@@ -1146,14 +1222,17 @@ ev:SetScript("OnEvent", function(_, e, a1, a2, a3, a4)
     LOG = ForeverWegweiserTestLog
     local meta = (C_AddOns and C_AddOns.GetAddOnMetadata) or GetAddOnMetadata
     local ver = tostring(meta and meta(ADDON, "Version") or "?")
-    -- neue Version oder altes Format: altes Log ganz weg (keine Reste), Schalter an oder aus bleibt
-    if LOG.ver ~= ver or LOG.fmt ~= 2 then
+    -- neue Version oder altes Format: altes Log ganz weg (keine Reste), Schalter an oder aus bleibt.
+    -- 1.5.00025 (A176, S 13:01: Krieger Logs bis L55 waren weg): bei neuer Version NICHT mehr leeren (jede Sitzung schreibt
+    -- ihre Version selbst in den Kopf, die Groessen Grenze kuerzt alte Zeilen). Leeren nur noch bei anderem Format
+    if LOG.fmt ~= 2 or (ns.LOG_LEEREN_BEI_VERSION == true and LOG.ver ~= ver) then
       -- 1.0: nur ein von Hand eingeschaltetes Log bleibt an (in der Beta war es fuer alle von selbst an)
       local on, hand = LOG.on, LOG.byHand
       if not hand then on = nil end
       for k in pairs(LOG) do LOG[k] = nil end
       LOG.on, LOG.byHand, LOG.ver, LOG.fmt = on, hand, ver, 2
     end
+    LOG.ver = ver
     LOG.lines = LOG.lines or {}
     LOG.sess = LOG.sess or {}
     if LOG.on == nil then LOG.on = BETA end
@@ -1323,6 +1402,17 @@ function ns.TestLogStart()
     end
     L("START", ("Addons %d: %s%s"):format(n, table.concat(add, ", "), n > #add and (", und " .. (n - #add) .. " weitere") or ""))
   end
+  -- 1.5.00014 (A107 4, K Ja): Questie und QuestieDB Stand, damit man in S Logs sieht, mit welchen Quest Daten gerechnet wurde.
+  -- Anzahl Quests erst nach 20 s (QuestieDB laedt nach dem Login)
+  do
+    local function V(nm) local v = meta and meta(nm, "Version"); return v and tostring(v) or "fehlt" end
+    L("QUESTIE", ("Questie %s, QuestieDB %s"):format(V("Questie"), V("QuestieDB")))
+    if C_Timer then C_Timer.After(20, function()
+      local lib = LibQuestieDB
+      local ok, all = pcall(function() return lib and lib.Quest and lib.Quest.GetAllIds and lib.Quest.GetAllIds() end)
+      L("QUESTIE", ("QuestieDB Quests %s, Questie %s, QuestieDB %s"):format(ok and type(all) == "table" and tostring(#all) or "?", V("Questie"), V("QuestieDB")))
+    end) end
+  end
   L("START", "Namen anderer Spieler stehen als Spieler 1, Spieler 2 (pro Sitzung neu gezaehlt), keine Chat Texte")
   -- 1.4zzg (M51, S 17:16): sammeln und teilen auch in der Pause (Log auch), dazu alle 5 Min eine PAUSE Zeile
   ns.Ticker(1, function() if not On() then return end local ok, err = pcall(Tick); if not ok then L("FEHLER", "Log Tick: " .. tostring(err)) end end, nil, true)
@@ -1348,6 +1438,8 @@ function ns.TestLogEvent(e, a1, a2, a3)
     ns.LOG_SEALQ.all = true
     pcall(ns.LogSealPump)
     pcall(ErrSum)
+    -- 1.5.00040 (A331 9): Zusammenfassung Zeit je Aufruf (die 10 laengsten Quellen)
+    if ns.ZeitAufrufText then pcall(function() L("ZEIT_AUFRUF", "Zusammenfassung: " .. ns.ZeitAufrufText(10)) end) end
     -- beim Ausloggen darf es kurz haken: Speicher genau messen (erst aufraeumen, dann pro Addon)
     -- 1.5b (Pr BER 03:25, S 1.4 Log 21:28: "LogCrypt.lua:112 script ran too long" beim Ausloggen): volles Aufraeumen bei
     -- 1 GB und mehr Lua dauert Sekunden, danach reicht die Zeit fuer die letzten Zeilen nicht mehr. Nur noch unter GC_MAX_MB
@@ -1683,8 +1775,26 @@ function ns.WaitsForRide()
   local nv = ns.navi
   local lg = nv and not nv.hidden and nv.legs and nv.legs[nv.cur or 1]
   if lg and (lg.kind == "ride" or lg.kind == "fly") then return true end
+  -- 1.5.00001 (Pr BER 20:25 Befund 3, HAENGT 2 in Orgrimmar beim Warten am Zeppelin): am Steg oder Turm stehen und als
+  -- naechstes kommt eine Fahrt (Route Schritt oder Navi Abschnitt danach) zaehlt auch als Warten
+  local nxt = (st and o.steps[(o.idx or 1) + 1]) or nil
+  local nlg = nv and not nv.hidden and nv.legs and nv.legs[(nv.cur or 1) + 1]
+  -- 1.5.00002 (K 01:05 Punkt 4, HAENGT 23:44 Orgrimmar beim Warten auf den Zeppelin): auch wenn vor der Fahrt noch kurze
+  -- Lauf Stuecke (Wegpunkte am Turm) kommen, bis zu LOOK Abschnitte nach vorne schauen
+  if not (nlg and nlg.kind == "ride") and nv and not nv.hidden and nv.legs then
+    for k = (nv.cur or 1) + 2, (nv.cur or 1) + ns.HANG_WAIT.LOOK do
+      local l2 = nv.legs[k]
+      if not l2 or l2.kind ~= "walk" and l2.kind ~= "ride" then break end
+      if l2.kind == "ride" then nlg = l2; break end
+    end
+  end
+  if ((nxt and nxt.travel) or (nlg and nlg.kind == "ride")) and ns.NearDock then
+    local m, x, y = Where()
+    if m and (x ~= 0 or y ~= 0) and ns.NearDock(m, x, y, ns.HANG_WAIT.DOCK_YD) then return true end
+  end
   return false
 end
+ns.HANG_WAIT = { DOCK_YD = 120, LOOK = 4 }   -- 1.5.00002: 80 > 120 yd (Turm mit Rampen), LOOK neu
 
 -- 1.4f (P182, P133 Rest h): Haenge Stellen auch ohne Test Log erkennen und teilen. Leichte Fassung der HAENGT Pruefung
 -- oben (gleiche Regeln: 90 s nicht naeher als 15 yd ans Ziel, dabei ueber 30 yd gelaufen, nicht im Kampf, nicht tot, nicht

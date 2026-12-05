@@ -178,7 +178,10 @@ local function OnMessage(msg, sender)
       if id and ns.PORTAL_TELE[id] and #list < 12 then list[#list + 1] = id end
     end
     g.ports = { ids = list, runes = math.min(tonumber(b) or 0, 999), t = GetTime() }
-    if ns.TestLog then ns.TestLog("GRUPPE", ("Portale von %s: %s, Runen %d"):format(who, #list > 0 and table.concat(list, ",") or "keine", g.ports.runes)) end
+    -- 1.5.00001 (Pr BER 20:25 Datenschutz: "Portale von ich <Name>"): who kommt mit Server Teil, den ersetzt der Log Filter
+    -- nicht. Nur den kurzen Namen ins Log (der Filter macht daraus "ich" oder "Spieler n")
+    local short = type(who) == "string" and (who:match("^([^%-]+)") or who) or tostring(who)
+    if ns.TestLog then ns.TestLog("GRUPPE", ("Portale von %s: %s, Runen %d"):format(short, #list > 0 and table.concat(list, ",") or "keine", g.ports.runes)) end
   elseif ns.PartyOnMessage then
     ns.PartyOnMessage(kind, who, select(2, strsplit("|", msg)))
   end

@@ -1,4 +1,4 @@
--- Gelaende aus den Spieldaten fuer Forever Wegweiser (Forever, Build WOW-70938patch1.60.1_Retail, Werkzeug Stand 194, 2026-11-16 12:34)
+-- Gelaende aus den Spieldaten fuer Forever Wegweiser (Forever, Build WOW-70959patch1.60.1_Retail, Werkzeug Stand 217, 2026-11-19 19:48)
 -- Aufbau pro Zone: siehe Kopf von Karte_Forever.lua im Werkzeug Ordner Karte
 FWW_AUTO_KARTE = FWW_AUTO_KARTE or {}
 FWW_AUTO_KARTE_RAW = FWW_AUTO_KARTE_RAW or {}
@@ -18,5 +18,5 @@ function FWW_AutoKarte(ui)
 end
 -- Zone wieder freigeben (Text bleibt, Tabelle kann der Speicher wieder wegraeumen)
 function FWW_AutoKarteFrei(ui) FWW_AUTO_KARTE[ui] = nil end
-FWW_KARTE_LOD = { [1411] = "ForeverWegweiser_Z1411", [1413] = "ForeverWegweiser_Z1413" }
-FWW_AUTO_KARTE_INFO = { format = 2, client = "forever", build = "WOW-70938patch1.60.1_Retail", stand = "194", erstellt = "2026-11-16" }
+FWW_KARTE_LOD = { [1411] = "KeineZeitLevelingGuide_Karte_Durotar", [1413] = "KeineZeitLevelingGuide_Karte_Brachland" }
+FWW_AUTO_KARTE_INFO = { format = 2, client = "forever", build = "WOW-70959patch1.60.1_Retail", stand = "217", erstellt = "2026-11-19" }

@@ -67,7 +67,8 @@ end
 -- dann blockiert Blizzard spaeter eigene Aktionen mit "UNKNOWN")
 ------------------------------------------------------------
 local confirm
-function ns.Confirm(text, yesText, onYes, noText)
+-- 1.5.00121: onNo (optional) fuer den Nein Knopf (Questlog voll Frage)
+function ns.Confirm(text, yesText, onYes, noText, onNo)
   if not confirm then
     local f = CreateFrame("Frame", "ForeverWegweiserConfirm", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
     f:SetSize(380, 120)
@@ -98,6 +99,7 @@ function ns.Confirm(text, yesText, onYes, noText)
   f.yes:SetScript("OnClick", function() f:Hide(); if onYes then onYes() end end)
   if onYes then
     f.no:SetText(noText or TR"Abbrechen"); f.no:Show()
+    f.no:SetScript("OnClick", function() f:Hide(); if onNo then onNo() end end)
     f.yes:ClearAllPoints(); f.yes:SetPoint("BOTTOMRIGHT", f, "BOTTOM", -6, 14)
   else
     f.no:Hide()

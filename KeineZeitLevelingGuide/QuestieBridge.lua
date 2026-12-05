@@ -16,9 +16,13 @@ end
 
 local loadT = GetTime and GetTime() or 0
 -- Questie noch nicht fertig: hoechstens so viele Sekunden, dann rechnet der Wegweiser trotzdem
+-- 1.5.00130 (A578, Dauer 00129 noroute skyborne 940439): 45 statt 90 s. Bei langsamem Questie stand die Route bis 90 s leer
+-- (Sim meldet ab 60 s keine Route). Danach rechnet der Wegweiser ohne Questie Machbar Frage und rechnet neu, sobald
+-- Questie fertig ist (Watch unten), wie bisher nach 90 s
+ns.QUESTIE_WARTE_S = 45
 function ns.QuestieWaitLeft()
   if Questie and Questie.started == true then return 0 end
-  return math.max(1, math.ceil(90 - (GetTime() - loadT)))
+  return math.max(1, math.ceil(ns.QUESTIE_WARTE_S - (GetTime() - loadT)))
 end
 local function Ready()
   -- erst wenn alle Addons geladen sind und der Ladebildschirm weg ist (Core.lua)
@@ -30,12 +34,12 @@ local function Ready()
   -- Manche Questie Versionen haben vor dem Start gar keinen Merker (nil statt false), auch das heisst: noch nicht fertig
   -- (Tester Log: "Questie ohne Startmeldung" und dann fehlten alle Startquests). Nach 90 Sekunden trotzdem, aber ohne Machbar Frage.
   if Questie.started ~= true then
-    if (GetTime() - loadT) < 90 then return false end
+    if (GetTime() - loadT) < ns.QUESTIE_WARTE_S then return false end
     -- Questie haengt noch (baut zb beim ersten Start seine Datenbank): weiter, aber ohne Questie "machbar" Frage,
     -- sonst fehlen die Startquests (Eleneutil Fall). Sobald Questie fertig ist, rechnet die Route neu.
     if not ns.questieEarly then
       ns.questieEarly = true
-      if ns.TestLog then ns.TestLog("RECHNER", "Questie ist nach 90s noch nicht gestartet, rechne ohne Questie Machbar Pruefung") end
+      if ns.TestLog then ns.TestLog("RECHNER", ("Questie ist nach %ds noch nicht gestartet, rechne ohne Questie Machbar Pruefung"):format(ns.QUESTIE_WARTE_S)) end
       local function Watch()
         if Questie.started ~= true then C_Timer.After(5, Watch); return end
         ns.questieEarly = nil
@@ -104,6 +108,16 @@ end
 -- Positionen eines NPCs auf den gewuenschten Karten
 local function NpcPoints(npcId, wantMaps)
   local out = {}
+  -- 1.5.00062 (A417): Geber Korrektur (Daten\FWW_Geber_Korrektur.lua) vor Questie, zb Ailee Farheart auf Zephras
+  local kg = FWW_GEBER_KORREKTUR and FWW_GEBER_KORREKTUR[npcId]
+  if kg then
+    local u2, x2, y2, city = Remap(kg[1], kg[2], kg[3], wantMaps)
+    if u2 then
+      local _, nm = pcall(QDB.QueryNPCSingle, npcId, "name")
+      table.insert(out, { u2, x2, y2, nm or "NPC", city = city })
+      return out
+    end
+  end
   local ok, spawns = pcall(QDB.QueryNPCSingle, npcId, "spawns")
   if not ok or type(spawns) ~= "table" then return out end
   local _, name = pcall(QDB.QueryNPCSingle, npcId, "name")

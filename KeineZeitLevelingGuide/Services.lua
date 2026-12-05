@@ -1,5 +1,62 @@
 local ADDON, ns = ...
 local TR = ns.TR
+-- 1.5.00034 (A301 1, S Ja 16:21): feste Reihenfolge (aus Exp 31059) ab jetzt Standard. Aus nur mit ns.FESTE_REIHENFOLGE = false
+if ns.FESTE_REIHENFOLGE == nil then ns.FESTE_REIHENFOLGE = true end
+-- 1.5.31059 Experiment (A293 Tor, S Ja 03:24 und 03:38): wie 31058 auch hier feste Reihenfolge der pairs Schleifen, mit
+-- ns.FESTE_REIHENFOLGE (Exp.lua). Grund: fest24 Seed 819201 lief mit 31058 noch auseinander, erste Abweichung in der Grind Schaetzung
+-- (Finish: pairs ueber cells, dann sort nach n mit Gleichstand, Top ueber names). Ohne Schalter wie bisher
+-- 1.5.00037 (A314 1, S Ja 00:43): feste Reihenfolge OHNE setfenv. Bis 00036 lief die Datei mit eigener Umgebung (setfenv), das
+-- brach C Funktionen, die ihr Rueckgabe Objekt aus der Umgebung des Aufrufers bauen (Vector2DMixin Fehler, A312). Jetzt ist die
+-- sortierte Schleife ns.P (gleicher Code wie vorher), und jede pairs Schleife dieser Datei ruft ns.P. Ergebnis wie 00034/00036,
+-- die Umgebung bleibt _G. Spaeter (A314 1) nur noch dort ns.P, wo die Reihenfolge das Ergebnis aendert
+ns.P = ns.P or (function()
+local _pairs0 = pairs
+local function _KeyTxt(k)
+  local tk = type(k)
+  if tk == "number" then return 1, k end
+  if tk == "string" then return 2, k end
+  if tk == "boolean" then return 3, k and "1" or "0" end
+  if tk == "table" then
+    local id = rawget(k, "id") or rawget(k, "qid")
+    if type(id) ~= "number" then id = -1 end
+    local function N(v) return type(v) == "number" and v or 0 end
+    local function S(v) return (type(v) == "string" or type(v) == "number") and tostring(v) or "" end
+    local q = rawget(k, "q")
+    local qid = type(q) == "table" and N(rawget(q, "id")) or 0
+    return 4, ("%014.3f|%s|%014.3f|%s|%s|%014.4f|%014.4f|%s|%014.5f|%014.5f|%s"):format(id, S(rawget(k, "kind")), qid, S(rawget(k, "obj")),
+      S(rawget(k, "cont")), N(rawget(k, "wx")), N(rawget(k, "wy")), S(rawget(k, "map")), N(rawget(k, "x")), N(rawget(k, "y")), S(rawget(k, "name")))
+  end
+  return 5, tostring(k)
+end
+return function(t)
+  if not ns.FESTE_REIHENFOLGE or type(t) ~= "table" then return _pairs0(t) end
+  local ks, rk, sk = {}, {}, {}
+  for k in next, t do
+    ks[#ks + 1] = k
+    local r, v = _KeyTxt(k)
+    rk[k], sk[k] = r, v
+  end
+  if #ks > 1 then
+    table.sort(ks, function(x, y)
+      local rx, ry = rk[x], rk[y]
+      if rx ~= ry then return rx < ry end
+      local vx, vy = sk[x], sk[y]
+      if vx ~= vy then return vx < vy end
+      return tostring(x) < tostring(y)
+    end)
+  end
+  local i = 0
+  return function()
+    while true do
+      i = i + 1
+      local k = ks[i]
+      if k == nil then return nil end
+      local v = t[k]
+      if v ~= nil then return k, v end
+    end
+  end, t, nil
+end
+end)()   -- kein neues local: die Datei hat schon 200 (Lua Grenze)
 
 -- Daten aus Questie: Lehrer, Gastwirte, Haendler, Reparatur, Flugmeister,
 -- Mob Level und Elite (Grind Spots, Gefahren) und Laufwege von NPCs.
@@ -80,7 +137,7 @@ local function BuildIndex()
           local nm, sb = N(id, "name") or "", N(id, "subName") or ""
           local txt = nm .. " " .. sb
           if txt:find("[Dd]ock") or txt:find("[Zz]eppelin") or txt:find("[Hh]afen") or (ns.EN and txt:find("[Hh]arbor")) or txt:find("[Ss]kycutter") then
-            for area, coords in pairs(N(id, "spawns") or {}) do
+            for area, coords in ns.P(N(id, "spawns") or {}) do
               local c = type(coords) == "table" and coords[1]
               if Ui(area) == zu and type(c) == "table" and c[1] and c[1] > 0 then
                 ns.dockNpcs[zu] = ns.dockNpcs[zu] or {}
@@ -96,7 +153,7 @@ local function BuildIndex()
         if band(flags, want) ~= 0 then
           local sp = N(id, "spawns")
           local name, sub = N(id, "name"), N(id, "subName")
-          for area, coords in pairs(type(sp) == "table" and sp or {}) do
+          for area, coords in ns.P(type(sp) == "table" and sp or {}) do
             local ui = Ui(area)
             local c = type(coords) == "table" and coords[1]
             if ui and type(c) == "table" and c[1] and c[1] > 0 then
@@ -139,9 +196,9 @@ local function BuildIndex()
       local T = ns.TAXI
       if not (type(T) == "table" and type(T.knoten) == "table" and F.fly and F.fly > 0) then return end
       local have = {}
-      for _, list in pairs(ns.svc) do for _, e in ipairs(list) do if e[6] and band(e[5] or 0, F.fly) ~= 0 then have[e[6]] = true end end end
+      for _, list in ns.P(ns.svc) do for _, e in ipairs(list) do if e[6] and band(e[5] or 0, F.fly) ~= 0 then have[e[6]] = true end end end
       local n = 0
-      for _, k in pairs(T.knoten) do
+      for _, k in ns.P(T.knoten) do
         local npc = type(k) == "table" and tonumber(k[11])
         if npc and npc > 0 and not have[npc] and type(k[4]) == "string" and k[4]:find(fac, 1, true) and tonumber(k[1]) and tonumber(k[2]) and tonumber(k[3]) then
           have[npc] = true
@@ -176,13 +233,13 @@ local RunNext
 local function Finish(ui, cells)
   local function Top(t)
     local best, bn
-    for k, v in pairs(t) do if not bn or v > bn then best, bn = k, v end end
+    for k, v in ns.P(t) do if not bn or v > bn then best, bn = k, v end end
     return best or TR"Mobs"
   end
   -- Nummer vom haeufigsten Mob (fuer Anvisieren und geladene Routen in einer anderen Sprache)
   local function TopId(cl) local n = Top(cl.names); return cl.ids and cl.ids[n] end
   local spots, elites = {}, {}
-  for _, cl in pairs(cells) do
+  for _, cl in ns.P(cells) do
     if cl.n >= 8 and cl.hi - cl.lo <= 6 then
       table.insert(spots, { cl.sx / cl.n, cl.sy / cl.n, Top(cl.names), cl.lo, cl.hi, n = cl.n, auto = true, mob = TopId(cl) })
     end
@@ -236,7 +293,7 @@ local function Start(ui)
         local elite = (rank == 1 or rank == 2 or rank == 3) -- Elite, seltene Elite, Boss
         local name = N(id, "name") or "?"
         local sp = N(id, "spawns")
-        for area, coords in pairs(type(sp) == "table" and sp or {}) do
+        for area, coords in ns.P(type(sp) == "table" and sp or {}) do
           if Ui(area) == ui and type(coords) == "table" then
             for k, c in ipairs(coords) do
               if k > 80 then break end
@@ -328,7 +385,7 @@ function ns.Waypoints(npcId, ui)
   if wpCache[key] ~= nil then return wpCache[key] or nil end
   local wp = N(npcId, "waypoints")
   local paths = {}
-  for area, list in pairs(type(wp) == "table" and wp or {}) do
+  for area, list in ns.P(type(wp) == "table" and wp or {}) do
     if Ui(area) == ui and type(list) == "table" then
       for _, path in ipairs(list) do
         local pts = {}
@@ -464,14 +521,28 @@ local function Memo(key, build)
   return out
 end
 -- bekannte Flugmeister (fuer Fluege in der Planung)
+-- 1.5.00001 (M64 Rest): solange der Index noch rechnet (die ersten 1 bis 2 Min nach dem Login), die bekannten Flugmeister
+-- direkt aus den Flug Daten der Karte (ns.TAXI.knoten, Feld 11 = NPC Nummer), ueber dieselbe NPC Nummer wie knownFP
+local function KnownFromTaxi()
+  local T = ns.TAXI
+  if not (T and type(T.knoten) == "table") then return {} end
+  local known, out = ns.KnownFP(), {}
+  for _, k in ns.P(T.knoten) do
+    local npc = type(k) == "table" and tonumber(k[11])
+    if npc and npc > 0 and known[npc] and tonumber(k[1]) and tonumber(k[2]) and tonumber(k[3]) then
+      out[#out + 1] = { map = k[1], x = k[2], y = k[3], name = (ns.EN and k[5] or k[6]) or k[5] or k[6] or "?", id = npc }
+    end
+  end
+  return out
+end
 function ns.KnownFlightMasters()
-  if not ns.svcReady then return {} end
+  if not ns.svcReady then return KnownFromTaxi() end
   local known = ns.KnownFP()
   local n = 0
-  for _ in pairs(known) do n = n + 1 end
+  for _ in ns.P(known) do n = n + 1 end
   return Memo("kfm|" .. tostring(known) .. "|" .. n, function()
     local out = {}
-    for ui, list in pairs(ns.svc) do
+    for ui, list in ns.P(ns.svc) do
       for _, e in ipairs(list) do
         if IsKind(e, "fly") and known[e[6]] and not e.city then table.insert(out, { map = ui, x = e[1], y = e[2], name = e[3], id = e[6] }) end
       end
@@ -497,7 +568,7 @@ do
     if memoSrc ~= ns.svc then memo, memoSrc = {}, ns.svc end
     if memo[nodeID] ~= nil then return memo[nodeID] or nil end
     local best, bd = false, 300
-    for ui, list in pairs(ns.svc) do
+    for ui, list in ns.P(ns.svc) do
       for _, e in ipairs(list) do
         if e[6] and IsKind(e, "fly") then
           local d = ns.WorldDist and ns.WorldDist({ k[1], k[2], k[3] }, { ui, e[1], e[2] })
@@ -513,7 +584,7 @@ function ns.FlightMasterById(id)
   if not (ns.svcReady and id) then return nil end
   if not fmById or fmSrc ~= ns.svc then
     fmById, fmSrc = {}, ns.svc
-    for ui, list in pairs(ns.svc) do
+    for ui, list in ns.P(ns.svc) do
       for _, e in ipairs(list) do
         if e[6] and not e.city and not fmById[e[6]] and IsKind(e, "fly") then fmById[e[6]] = { map = ui, x = e[1], y = e[2], name = e[3], id = e[6] } end
       end
@@ -521,7 +592,7 @@ function ns.FlightMasterById(id)
     -- 1.3zj (Pr 10:25, K 10:44 Punkt 3: geteilte Fluege nie uebernommen): Flugmeister in Hauptstaedten (Orgrimmar, Donnerfels,
     -- Sturmwind, Eisenschmiede ...) gab es hier nie, darum war jeder Flug von oder zu einer Stadt "nicht plausibel" (auch die
     -- eigenen Messungen). Stadt Eintraege nur, wenn die Zone keinen hat
-    for ui, list in pairs(ns.svc) do
+    for ui, list in ns.P(ns.svc) do
       for _, e in ipairs(list) do
         if e[6] and e.city and not fmById[e[6]] and IsKind(e, "fly") then fmById[e[6]] = { map = ui, x = e[1], y = e[2], name = e[3], id = e[6], city = true } end
       end
@@ -535,7 +606,7 @@ function ns.Vendors()
   if not ns.svcReady then return {} end
   return Memo("vendor", function()
     local out = {}
-    for ui, list in pairs(ns.svc) do
+    for ui, list in ns.P(ns.svc) do
       for _, e in ipairs(list) do
         if IsKind(e, "vendor") and not e.city then table.insert(out, { map = ui, x = e[1], y = e[2], name = e[3], id = e[6] }) end
       end
@@ -550,7 +621,7 @@ function ns.Trainers(cls)
   local _, own = UnitClass("player")
   return Memo("trainer|" .. tostring(cls) .. "|" .. tostring(own), function()
     local out = {}
-    for ui, list in pairs(ns.svc) do
+    for ui, list in ns.P(ns.svc) do
       for _, e in ipairs(list) do
         if IsKind(e, "trainer", cls) then table.insert(out, { map = ui, x = e[1], y = e[2], name = e[3], id = e[6], city = e.city }) end
       end
@@ -564,7 +635,7 @@ function ns.Inns()
   if not ns.svcReady then return {} end
   return Memo("inn", function()
     local out = {}
-    for ui, list in pairs(ns.svc) do
+    for ui, list in ns.P(ns.svc) do
       for _, e in ipairs(list) do
         if IsKind(e, "inn") and not e.city then table.insert(out, { map = ui, x = e[1], y = e[2], name = e[3], id = e[6] }) end
       end
@@ -682,7 +753,7 @@ local function Hints()
   -- 19.32 (Navi Chat Vorschlag): ab Level 30 nur, wenn das Addon schon einen Flugpunkt kennt (sonst kennt es deine
   -- Flugpunkte einfach noch nicht, dann kommt statt dessen der Hinweis "Flugkarte einmal oeffnen")
   local nFP = 0
-  for _ in pairs(db.knownFP or {}) do nFP = nFP + 1 end
+  for _ in ns.P(db.knownFP or {}) do nFP = nFP + 1 end
   local flyOk = not (L >= 30 and nFP == 0)
   for _, e in ipairs((Snoozed("fly") or not flyOk) and {} or ns.FlightMasters(mapID)) do
     local d = ns.WorldDist({ mapID, px, py }, { mapID, e[1], e[2] })
@@ -817,11 +888,19 @@ function ns.EndSession()
   local px, py = pos:GetXY()
   local inn, d = ns.NearestSvc("inn", map, px, py, true)
   if not inn then ns.Print(TR"Kein Gasthaus gefunden"); return end
+  -- 1.5.00056 (Sim basis20_00049 Teldrassil 854021: Feierabend in der Dunkelkueste mit L14 schickte den Pfeil zu Fuss zum
+  -- Gastwirt Vizzie in Winterquell, 2792 s ueber Teufelswald, Eschental und Brachland): weiter als ns.FEIERABEND_MAX_YD kein
+  -- Gasthaus als Ziel, dann hier ausloggen (Schlafsack) oder Ruhestein
+  if d and d > (ns.FEIERABEND_MAX_YD or 2500) then
+    ns.Print((TR"Kein Gasthaus in der Nähe (nächstes %s, ca %d Yards). Logg hier aus oder nimm den Ruhestein."):format(inn.name or "?", math.floor(d)))
+    if ns.TestLog then ns.TestLog("FEIERABEND", ("Gasthaus zu weit: %s %d yd, kein Pfeil Ziel"):format(inn.name or "?", math.floor(d))) end
+    return
+  end
   local me = { map, px, py }
   local tgt = { inn.map, inn.x, inn.y }
   -- fertige Quests, deren Abgabe kaum Umweg ist
   local on = {}
-  for ui, list in pairs(ns.qEnds or {}) do
+  for ui, list in ns.P(ns.qEnds or {}) do
     for _, e in ipairs(list) do
       local a = ns.WorldDist(me, { ui, e[1], e[2] })
       local b = ns.WorldDist({ ui, e[1], e[2] }, tgt)
@@ -1090,7 +1169,7 @@ local START_BIND = {
   Dwarf = { 1426, 0.299, 0.712 }, Gnome = { 1426, 0.299, 0.712 },
   NightElf = { 1438, 0.587, 0.443 },
 }
-for _, b in pairs(START_BIND) do if ns.FixXY then b[2], b[3] = ns.FixXY(b[1], b[2], b[3]) end end
+for _, b in ns.P(START_BIND) do if ns.FixXY then b[2], b[3] = ns.FixXY(b[1], b[2], b[3]) end end
 ns.START_BIND = START_BIND
 local function HomeName() return GetBindLocation and GetBindLocation() or nil end
 
@@ -1316,12 +1395,12 @@ local function FirstStart(tries, known)
   end
   local nDone = 0
   local c = Questie and Questie.db and Questie.db.char and Questie.db.char.complete
-  if type(c) == "table" then for _ in pairs(c) do nDone = nDone + 1 end end
+  if type(c) == "table" then for _ in ns.P(c) do nDone = nDone + 1 end end
   local nLog = 0
   if ns.ReadLog then pcall(ns.ReadLog) end
-  for _ in pairs(ns.logProgress or {}) do nLog = nLog + 1 end
+  for _ in ns.P(ns.logProgress or {}) do nLog = nLog + 1 end
   local nFP = 0
-  for _ in pairs(db.knownFP or {}) do nFP = nFP + 1 end
+  for _ in ns.P(db.knownFP or {}) do nFP = nFP + 1 end
   if ns.TestLog then
     ns.TestLog("START", ("ERSTER START: %d erledigte Quests, %d im Log, %d Flugpunkte, Ruhestein %s (%s), Lehrer Stand Level %d, Level %d"):format(
       nDone, nLog, nFP, tostring(home or "?"), bindWas or "Ort unbekannt", db.trainedAt or 0, L))
@@ -1405,7 +1484,7 @@ ev:SetScript("OnEvent", function(_, event, ...)
       local px, py = pos:GetXY()
       db.knownFP = db.knownFP or {}
       local maps = { mapID }
-      for city, parent in pairs(ns.cityParent or {}) do if city == mapID then table.insert(maps, parent) end end
+      for city, parent in ns.P(ns.cityParent or {}) do if city == mapID then table.insert(maps, parent) end end
       for _, ui in ipairs(maps) do
         for _, e in ipairs(ns.svc[ui] or {}) do
           if IsKind(e, "fly") then
@@ -1444,7 +1523,7 @@ ev:SetScript("OnEvent", function(_, event, ...)
             end
           end
         end
-        for ui, list in pairs(ns.svc) do
+        for ui, list in ns.P(ns.svc) do
           for _, e in ipairs(list) do
             if IsKind(e, "fly") and not e.city then
               local ok, c, w = pcall(C_Map.GetWorldPosFromMapPos, ui, CreateVector2D(e[1], e[2]))

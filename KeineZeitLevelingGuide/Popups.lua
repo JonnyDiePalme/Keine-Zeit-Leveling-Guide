@@ -61,6 +61,7 @@ end
 ------------------------------------------------------------
 local warn, warned
 local function QuestCount()
+  if ns.QLogNum then local _, n = ns.QLogNum(); return n end   -- 1.5.00031 (A250): Forever hat nur C_QuestLog
   if not GetNumQuestLogEntries then return 0 end
   local _, n = GetNumQuestLogEntries()
   n = ns.Plain and ns.Plain(n) or n

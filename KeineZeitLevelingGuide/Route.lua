@@ -81,9 +81,17 @@ function ns.RaceOK(rr, rid, faction)
   if not rr or rr <= 0 or not rid then return true end
   if ns.HasBit(rr, rid - 1) then return true end
   if rid <= 8 then return false end
-  if ns.RaceKnown(rid) then return false end
   faction = faction or (UnitFactionGroup and UnitFactionGroup("player"))
   local list = faction == "Horde" and HORDE_RACES or (faction == "Alliance" and ALLY_RACES) or {}
+  if ns.RaceKnown(rid) then
+    -- 1.5.00007 (A064, warum_ps3: Skyborne 345 mal "anderes Volk"): eine Maske mit ALLEN alten Voelkern der eigenen Seite
+    -- ist eine Fraktions Quest und gilt auch fuer Forever Voelker. Volks Quests (nur Tauren, nur Zwerg) bleiben gesperrt.
+    if ns.RACE_FAC_FIX ~= false and #list > 0 then
+      for _, b in ipairs(list) do if not ns.HasBit(rr, b) then return false end end
+      return true
+    end
+    return false
+  end
   for _, b in ipairs(list) do if ns.HasBit(rr, b) then return true end end
   return false
 end
@@ -150,9 +158,37 @@ local function Site()
   return f and (f .. ":" .. l) or "?"
 end
 ns.slowCount = {}
+-- 1.5.00040 (A331 9, Test "Zeit je Aufruf"): je Ticker und eigenem OnUpdate Rahmen die laengste Zeit, getrennt Kampf und ohne
+-- Kampf, dazu Anzahl ueber ZEIT_AUFRUF.MS. Die Quelle (Datei:Zeile) wird beim Anmelden einmal gemerkt (Site in ns.Ticker und
+-- ns.MessOnUpdate). Jeder Aufruf ueber ZEIT_AUFRUF.MS gibt sofort eine Test Log Zeile ZEIT_AUFRUF mit Schritt und Kampf,
+-- beim Ausloggen kommt die Zusammenfassung (DebugLog.lua)
+ns.ZEIT_AUFRUF = { MS = 50 }
+ns.zeitAufruf = {}
 function ns.SlowMark(site, ms)
   ns.slowLast = { site = site, ms = ms, t = GetTime() }
   ns.slowCount[site] = (ns.slowCount[site] or 0) + 1
+  local kampf = InCombatLockdown and InCombatLockdown() and true or false
+  local z = ns.zeitAufruf[site]
+  if not z then z = { maxK = 0, maxO = 0, n = 0 }; ns.zeitAufruf[site] = z end
+  if kampf then if ms > z.maxK then z.maxK = ms end elseif ms > z.maxO then z.maxO = ms end
+  if ms > (ns.ZEIT_AUFRUF.MS or 50) then
+    z.n = z.n + 1
+    if ns.TestLog then
+      local o = ns.db and ns.db.opt
+      ns.TestLog("ZEIT_AUFRUF", ("%s %d ms, Kampf %s, Schritt %s"):format(tostring(site), math.floor(ms + 0.5), kampf and "ja" or "nein", tostring(o and (o.idx or 1) or "-")))
+    end
+  end
+end
+function ns.ZeitAufrufText(n)
+  local list = {}
+  for site, z in pairs(ns.zeitAufruf) do list[#list + 1] = { site, math.max(z.maxK, z.maxO), z } end
+  table.sort(list, function(a, b) return a[2] > b[2] end)
+  local out = {}
+  for i = 1, math.min(n or 10, #list) do
+    local e = list[i]
+    out[#out + 1] = ("%s ohne Kampf %d ms, im Kampf %d ms, ueber %d ms %d mal"):format(e[1], math.floor(e[3].maxO + 0.5), math.floor(e[3].maxK + 0.5), ns.ZEIT_AUFRUF.MS or 50, e[3].n)
+  end
+  return #out > 0 and table.concat(out, " | ") or "nichts ueber 40 ms"
 end
 -- 1.4zzn (P217 Punkt 5, S 06:02 "in einem Zug"): Ruhe. Pause oder keine offene Route und kein Navi: Takte unter
 -- IDLE.MIN_S Sekunden (ohne keep) laufen nur noch alle IDLE.MIN_S Sekunden. Zustand je IDLE.CHECK_S neu
@@ -175,6 +211,14 @@ end
 -- 1.4zzn (K 06:15 Punkt 1, Pr WUNSCH 05:55): Zeit je Takt Stelle (Datei:Zeile) zusammenzaehlen, die LEISTUNG Wache
 -- schreibt alle 5 Min die teuersten 15 (ns.TickProfTop). Kostet nur eine Addition, die Messung gab es schon
 ns.tickProf = {}
+function ns.TickMemTop(n)
+  local list = {}
+  for site, v in pairs(ns.tickProf) do if (v[3] or 0) > 0 then list[#list + 1] = { site, v[3], v[2] } end end
+  table.sort(list, function(a, b) return a[2] > b[2] end)
+  local out = {}
+  for i = 1, math.min(n or 10, #list) do out[i] = list[i] end
+  return out
+end
 function ns.TickProfTop(n, reset)
   local list = {}
   for site, v in pairs(ns.tickProf) do list[#list + 1] = { site, v[1], v[2] } end
@@ -183,6 +227,18 @@ function ns.TickProfTop(n, reset)
   for i = 1, math.min(n or 15, #list) do out[i] = list[i] end
   if reset then ns.tickProf = {} end
   return out
+end
+-- 1.5.00040 (A331 9): eigene OnUpdate Rahmen messen wie ns.Ticker. Quelle = wer ns.MessOnUpdate aufruft, einmal beim Anmelden
+function ns.MessOnUpdate(fn)
+  local site = Site()
+  local clock = debugprofilestop
+  if not clock then return fn end
+  return function(...)
+    local t0 = clock()
+    fn(...)
+    local ms = clock() - t0
+    if ms > 40 then ns.SlowMark(site, ms) end
+  end
 end
 -- 1.3x (P108): inPause = laeuft auch in der Pause weiter (nur Anzeige, zb Mini Fenster mit XP Balken und Tempo)
 function ns.Ticker(interval, fn, keep, inPause)
@@ -200,12 +256,16 @@ function ns.Ticker(interval, fn, keep, inPause)
       if n % (interval < 1 and 4 or 2) ~= 0 then return end
     end
     if not clock then return fn(...) end
+    -- 1.5.00013 (A104 2, Lua Zuwachs 160 bis 320 MB in 5 Min): dazu neuer Speicher je Takt Stelle in KB (ns.TickMemTop)
+    local k0 = collectgarbage("count")
     local t0 = clock()
     local r = fn(...)
     local ms = clock() - t0
+    local kb = collectgarbage("count") - k0
+    if kb < 0 then kb = 0 end
     if ms > 40 then ns.SlowMark(site, ms) end
     local p = ns.tickProf[site]
-    if p then p[1], p[2] = p[1] + ms, p[2] + 1 else ns.tickProf[site] = { ms, 1 } end
+    if p then p[1], p[2], p[3] = p[1] + ms, p[2] + 1, (p[3] or 0) + kb else ns.tickProf[site] = { ms, 1, kb } end
     return r
   end)
 end
@@ -273,12 +333,32 @@ end
 -- Texte wie "SHENDRALAS" sind neue Forever Zonen, deren Karten ID beim Einloggen gesucht wird.
 local SHARED = {
   1442, 1440, 1424, 1441,                         -- Steinkrallen 21, Eschental 24, Huegelland 27, Nadeln 30
-  1417, 1445, 1443, 1434,                         -- Arathi 32, Duestermarschen 34, Desolace 36, Schlingendorn 38
-  "SHENDRALAS", 2548, 1418, 1435,                 -- Shen'dralas 41, Riverglades 43, Oedland, Suempfe
+  1417, 1445, 1443, 2548, 1434,                   -- Arathi 32, Duestermarschen 34, Desolace 36, Riverglades 37, Schlingendorn 38
+  "SHENDRALAS", 1418, 1435,                       -- Shen'dralas 41, Oedland, Suempfe
+  -- 1.5.00013 (A103 3, K Ja 07:05): Riverglades vor Schlingendorn (Quests dort meist Level 36 bis 38, ATT), vorher nach Shen'dralas auf 43
+  -- 1.5.00015 (A111 1: warum_ps8 1.8 Std langsamer, zwei Kontinent Wechsel): nur noch mit Schalter ns.RIVER_FRUEH = true
   1446, 1444, 1425, 1427,                         -- Tanaris 45, Feralas 47, Hinterland 49, Sengende Schlucht
   1449, 1447, 1428, 1448,                         -- Un'Goro 51, Azshara, Brennende Steppe 53, Teufelswald 54
   1422, 1423, 1451, 1452, 2482,                   -- West Pest 56, Ost Pest 57, Silithus 58, Winterquell 59, Hyjal 60
 }
+-- 1.5.00015 (A111 1): alte Reihenfolge bis 00012 (Riverglades nach Shen'dralas, Band 35 bis 45). Standard wieder diese,
+-- die neue (oben) nur mit ns.RIVER_FRUEH = true, damit K beides messen kann
+local SHARED_ALT = {
+  1442, 1440, 1424, 1441,
+  1417, 1445, 1443, 1434,
+  "SHENDRALAS", 2548, 1418, 1435,
+  1446, 1444, 1425, 1427,
+  1449, 1447, 1428, 1448,
+  1422, 1423, 1451, 1452, 2482,
+}
+function ns.SharedOrder()
+  return ns.RIVER_FRUEH == true and SHARED or SHARED_ALT
+end
+function ns.RiverApply()
+  local z = ns.zones and ns.zones[2548]
+  if not z then return end
+  if ns.RIVER_FRUEH == true then z.min, z.max, z.area = 35, 42, 37 else z.min, z.max, z.area = 35, 45, 40 end
+end
 
 -- neue Forever Zonen: Name zum Suchen und Levelbereich
 ns.foreverZones = {
@@ -321,7 +401,10 @@ ns.racePlansAlliance = {
   -- Skyborne gibt es auch bei der Allianz: Start auf Zephras Isle (bis ca 13, dann mit dem Himmelsschiff nach Dalaran,
   -- die Questreihe geht weiter nach Sturmwind und Westfall).
   -- Vorher fiel die Allianz Skyborne auf den Menschen Plan zurueck und die Route schickte sie nach Elwynn.
-  Skyborne = { name = "Skyborne", start = { "ZEPHRAS" }, levels = { { "ZEPHRAS", 1, 13 } }, entry = {} },
+  -- 1.5.00041r (A383, S 21:10): danach Himmelsschiff nach Dalaran, Portal nach Sturmwind, dann wie der Mensch Westfall (vorher
+  -- ohne Folge Zone: zu Fuss von Dalaran nach Loch Modan)
+  -- 1.5.00041s (A383 Sky Probe: trotzdem nach Loch Modan): festBis 15, andere Zonen ab 10 erst ab Level 15 erlaubt
+  Skyborne = { name = "Skyborne", start = { "ZEPHRAS", 1436 }, levels = { { "ZEPHRAS", 1, 12 }, { 1436, 12, 15 } }, entry = {}, festBis = 15 },
 }
 ns.racePlansAlliance.Windshaper = ns.racePlansAlliance.Skyborne
 ns.levelPlanAlliance = nil -- wird aus den Zonen erzeugt
@@ -338,7 +421,7 @@ ns.travelHintAlliance = {
   ["1432>1433"] = TR"Durch Dun Morogh nach Eisenschmiede, dann mit der Tiefenbahn nach Sturmwind.",
   ["1432>1439"] = TR"Über das Sumpfland nach Menethil, dort das Schiff nach Auberdine.",
   ["1439>1433"] = TR"Schiff Auberdine nach Menethil, dann fliegen oder laufen nach Seenhain.",
-  ["ZEPHRAS>1436"] = TR"Nach der letzten Startquest mit dem Himmelsschiff nach Dalaran, dann nach Sturmwind zu Bolvar und weiter nach Westfall zur Spähkuppe.",
+  ["ZEPHRAS>1436"] = TR"Nach der letzten Startquest mit dem Himmelsschiff nach Dalaran, dort das Portal nach Sturmwind nehmen, zu Bolvar und weiter nach Westfall zur Spähkuppe.",
 }
 
 -- Startzonen, die ein Volk nicht braucht, kommen ganz ans Ende zum Erkunden
@@ -358,6 +441,7 @@ ns.travelHint = {
   ["ZEPHRAS>1413"] = TR"Nach der letzten Startquest mit dem Himmelsschiff nach Mulgore, dann nach Orgrimmar zu Thrall und über Durotar nach Wegekreuz.",
   ["ZEPHRAS>1421"] = TR"Nach der letzten Startquest mit dem Himmelsschiff nach Mulgore, dann nach Orgrimmar zu Thrall, Zeppelin nach Tirisfal und in den Silberwald zum Grabmal.",
   ["1434>SHENDRALAS"] = TR"Shen'dralas liegt zwischen Desolace und Mulgore, rein geht es durchs Knochental im Süden von Desolace.",
+  ["1443>2548"] = TR"Riverglades liegt östlich vom Ödland. Von Desolace nach Tanaris, dort in Steamwheedle Port das Schiff nach Powderfuse Port nehmen. Die Horde Quests starten bei Rog'mar.",
   ["SHENDRALAS>2548"] = TR"Riverglades liegt östlich vom Ödland. Zu Fuss über das Ödland, oder mit dem Schiff von Steamwheedle Port in Tanaris nach Powderfuse Port. Die Horde Quests starten bei Rog'mar.",
   ["1452>2482"] = TR"Hyjal: durch die Darkwhisper Schlucht im Süden von Winterquell.",
 }
@@ -443,6 +527,7 @@ function ns.SetupRace()
   end
   plan = plan or ns.racePlans.Orc
   ns.race, ns.racePlan = race, plan
+  if ns.RiverApply then ns.RiverApply() end
   ns.levelPlan = ns.AutoLevelPlan(false)
   local order, seen = {}, {}
   local function Push(id)
@@ -452,11 +537,15 @@ function ns.SetupRace()
   local _, cls = UnitClass("player")
   local directCls = plan.directClass or { HUNTER = true, SHAMAN = true }
   local start = (plan.direct and cls and directCls[cls]) and plan.direct or plan.start
+  -- 1.5.00088 (A458, S 14:38): Brachland vor Silberwald. Durotar, Mulgore und Skyborne Horde Starter gehen nach dem
+  -- Startgebiet direkt nach Wegekreuz, kein Abstecher Tirisfal/Silberwald (auch wenn der schneller waere).
+  -- Schalter ns.BRACHLAND_VOR = false: wie vorher (RestedXP Weg ueber Tirisfal und Silberwald)
+  if ns.BRACHLAND_VOR ~= false and plan.direct then start = plan.direct end
   ns.raceStart = start
   for _, id in ipairs(start) do Push(id) end
   -- Reihenfolge ab Brachland wie im Level Plan (erster Besuch zaehlt), danach der Rest
   for _, sg in ipairs(ns.levelPlan or {}) do Push(sg[1]) end
-  for _, id in ipairs(SHARED) do Push(id) end
+  for _, id in ipairs(ns.SharedOrder()) do Push(id) end
   for _, id in ipairs(STARTZONES) do Push(id) end
   ns.zoneOrder = order
   -- Plan Abschnitte mit echten Karten IDs: zuerst die Startgebiete (wie RestedXP), dann der Level Plan
@@ -489,10 +578,25 @@ function ns.SetupRace()
   ns.travelHint = hints
 end
 
+-- 1.5.00088 (A458, S 14:38): Brachland vor Silberwald. Wer in Durotar, Mulgore oder auf Zephras Isle (Horde) gestartet
+-- ist, bekommt in der Planung bis Level 20 keine Zonen Tirisfal/Silberwald/Unterstadt (damit auch kein Zeppelin
+-- Orgrimmar nach Unterstadt), ausser du stehst schon dort. Schalter ns.BRACHLAND_VOR = false: aus,
+-- ns.BRACHLAND_BIS = Level (Standard 20). Aufruf aus dem Optimizer bei den erlaubten Zonen.
+function ns.BrachlandSperre(allowed, L0, pmap0, mapID)
+  if ns.BRACHLAND_VOR == false or ns.faction == "Alliance" then return end
+  if (L0 or 0) >= (tonumber(ns.BRACHLAND_BIS) or 20) then return end
+  local rs = ns.raceStart and ns.raceStart[1]
+  if not (rs == 1411 or rs == 1412 or rs == "ZEPHRAS") then return end
+  for _, ui in ipairs({ 1420, 1421, 1458 }) do
+    if ui ~= pmap0 and ui ~= mapID then allowed[ui] = nil end
+  end
+end
+
 -- Allianz: eigener Plan, Horde Hubs und Horde Flugpunkte gelten nicht
 function ns.SetupAlliance(race)
   local plan = ns.racePlansAlliance[race or ""] or ns.racePlansAlliance.Human
   ns.race, ns.racePlan, ns.faction = race, plan, "Alliance"
+  if ns.RiverApply then ns.RiverApply() end
   ns.levelPlan = ns.AutoLevelPlan(true)
   ns.hubs, ns.fp = {}, {}
   ns.travelHint = ns.travelHintAlliance
@@ -504,7 +608,7 @@ function ns.SetupAlliance(race)
   ns.raceStart = plan.start
   for _, id in ipairs(plan.start) do Push(id) end
   for _, sg in ipairs(ns.levelPlan) do Push(sg[1]) end
-  for _, id in ipairs(SHARED) do Push(id) end
+  for _, id in ipairs(ns.SharedOrder()) do Push(id) end
   for _, id in ipairs(STARTZONES_A) do Push(id) end
   ns.zoneOrder = order
   ns.plan = {}
@@ -513,9 +617,13 @@ function ns.SetupAlliance(race)
     local id = R(sg[1])
     if id then table.insert(ns.plan, { id, sg[2], sg[3] }) end
   end
+  local festZ = {}
+  for _, sg in ipairs(plan.levels) do local id = R(sg[1]); if id then festZ[id] = true end end
   for _, sg in ipairs(ns.levelPlan) do
     local id = R(sg[1])
-    if id then table.insert(ns.plan, { id, sg[2], sg[3] }) end
+    -- 1.5.00041s: festBis, bis dahin nur die Zonen aus levels
+    local lo = (plan.festBis and not festZ[id] and sg[2] < plan.festBis) and plan.festBis or sg[2]
+    if id and lo <= sg[3] then table.insert(ns.plan, { id, lo, sg[3] }) end
   end
   ns.entry = plan.entry or {}
   local hints = {}
@@ -529,7 +637,7 @@ end
 
 -- Standard bis zum Einloggen
 ns.zoneOrder = { 1412, 1413 }
-for _, id in ipairs(SHARED) do if type(id) == "number" then table.insert(ns.zoneOrder, id) end end
+for _, id in ipairs(SHARED_ALT) do if type(id) == "number" then table.insert(ns.zoneOrder, id) end end
 for _, id in ipairs({ 1411, 1420, 1421 }) do table.insert(ns.zoneOrder, id) end
 ns.entry = {}
 
@@ -543,6 +651,17 @@ local ONLY_A = { [1433] = true, [1431] = true, [1437] = true }
 -- Gebiet der anderen Fraktion (Startgebiete, Hauptstaedte, Zonen ohne eigene Lager): dort nicht farmen
 local CAP_A = { [1453] = true, [1455] = true, [1457] = true }
 local CAP_H = { [1454] = true, [1456] = true, [1458] = true }
+-- 1.5.00051 (A407 2, S Regel 28.11. 17:51: Horde Skyborne kommt vom Schiff aufs Mulgore Plateau, nicht umgekehrt; Sim 00049
+-- Durotar 854071 und 854050 mit Tempo Alles: Orc mit L14 per Himmelsschiff nach Zephras, 10 Std dort): Zephras ist nur fuer
+-- die, deren Start dort ist (Skyborne). Fuer alle anderen nie ein Ziel. ns.ZEPHRAS_NUR_EIGEN = false: wie bis 00050
+ns.ZEPHRAS_NUR_EIGEN = true
+function ns.ZephrasFremd(map)
+  if not (ns.ZEPHRAS_NUR_EIGEN and map) then return false end
+  local z = R("ZEPHRAS")
+  if not z or map ~= z then return false end
+  for _, id in ipairs(ns.raceStart or {}) do if R(id) == z then return false end end
+  return true
+end
 function ns.EnemyZone(map)
   if not map then return false end
   local alliance = UnitFactionGroup and UnitFactionGroup("player") == "Alliance"
@@ -580,7 +699,7 @@ ns.zones = {
   [1417] = { min = 30, max = 40, area = 35, q = 20 }, -- Arathihochland
   [1418] = { min = 35, max = 45, area = 40, q = 15 }, -- Oedland
   [1435] = { min = 35, max = 45, area = 40, q = 12 }, -- Suempfe des Elends
-  [2548] = { min = 35, max = 45, area = 40, q = 25 }, -- Riverglades (Forever)
+  [2548] = { min = 35, max = 42, area = 37, q = 25 }, -- Riverglades (Forever), 1.5.00013 (A103 3): Band 35 bis 42 (vorher bis 45)
   [1446] = { min = 40, max = 50, area = 45, q = 25 }, -- Tanaris
   [1444] = { min = 40, max = 50, area = 45, q = 25 }, -- Feralas
   [1425] = { min = 40, max = 50, area = 45, q = 20 }, -- Hinterland

@@ -25,6 +25,12 @@ local byte = string.byte
 local SAFE_MAX = 1.2     -- Pfeil: sicherer Weg nur, wenn er hoechstens so viel laenger ist als der schnelle (Sascha)
 local MOB_PEN = 60       -- Umweg in Yards pro zaehlendem Mob neben einer Kante (wie das Werkzeug), Elite dreifach
 local RIDE_MUL = 0.85    -- Reitwege mit Reittier: so viel billiger
+-- 1.5.00050 (A395 Stufe 2, R Review hoehlen_gefahr 3.2, S 29.11. 04:33 keine Wege durch Gebiete mit viel hoeheren Gegnern):
+-- Gegner Level an der Kante gegen dein Level. Abstand = mittleres Level der Gegner an der Kante (Elite plus 3) minus dein
+-- Level. 1 bis 3: Kante mal F1, 4 bis 7: mal F2, ab 8: mal F3 (fast gesperrt, aber nie ganz, damit es immer einen Weg gibt).
+-- Ist der schnelle Weg so gefaehrlich (ab UMWEG_AB), darf der sichere bis UMWEG_MAX mal so lang sein statt SAFE_MAX.
+-- Nur im sicheren Pfeil (Einstellung arrowSafe). ON = false: wie bis 00049
+ns.GEFAHR_LV = ns.GEFAHR_LV or { ON = true, F1 = 1.5, F2 = 5, F3 = 20, ELITE = 3, UMWEG_AB = 4, UMWEG_MAX = 3 }
 local K3_STEEP = 2       -- 19.2 Notkanten k3 (Werkzeug Stand 27): steile Meter zaehlen so viel mehr, dazu ein fester Zuschlag
 local K3_ADD = 20
 -- 19.27 (Sascha Teil 1 Punkt 5, Werkzeug Stand 46): Sprungkanten k4 { a, b, Meter, Fallhoehe } nur bergab von a nach b,
@@ -597,6 +603,14 @@ local function BuildPlan(ui, d)
   -- Uebergaenge: die Seite dieser Zone ist ein Knoten des Netzes (gleiche Stelle)
   local idx = {}
   for i = 1, #p / 3 do idx[("%.4f:%.4f"):format(p[i * 3 - 2], p[i * 3 - 1])] = i end
+  -- 1.5.00002 (M70, Co Arbeit 16.11. 03:35, Ka Stand 192): Art je Uebergang aus xart { za, ax, ay, zb, bx, by, code } (gleiche
+  -- 6 Werte wie in xpass), code 0 n normal, 1 b Bruecke, 2 t Tunnel, 3 p Pass, 4 s Schwimmen, 5 a Aufzug. Fehlt: normal
+  local ARTC = { [0] = "n", "b", "t", "p", "s", "a" }
+  local artOf = {}
+  local function XKey(e) return ("%s:%.4f:%.4f:%s:%.4f:%.4f"):format(tostring(e[1]), e[2] or 0, e[3] or 0, tostring(e[4]), e[5] or 0, e[6] or 0) end
+  for _, e in ipairs(d.xart or EMPTY) do
+    if type(e) == "table" and #e >= 7 and ARTC[e[7]] then artOf[XKey(e)] = ARTC[e[7]] end
+  end
   for _, e in ipairs(d.xpass or EMPTY) do
     local x, y, z2, x2, y2
     if e[1] == ui then x, y, z2, x2, y2 = e[2], e[3], e[4], e[5], e[6]
@@ -607,8 +621,10 @@ local function BuildPlan(ui, d)
       x2, y2 = Conv(z2, x2, y2)
       -- 19.25 Werkzeug Stand 52: 9 Werte = fester Uebergang mit Zeit (Aufzug), 8. Sekunden, 9. Ort geschaetzt (1)
       local sec = (type(e[8]) == "number" and e[8] > 0) and e[8] or nil
+      -- 1.5.00002 (M70): Art aus der S Liste, Schwimmen kostet im Zonen Graph wie geschwommene Meter
+      local art = artOf[XKey(e)]
       P.pass[#P.pass + 1] = { x = x, y = y, z2 = z2, x2 = x2, y2 = y2, prio = e[7] or 1, node = node, pos = node and P.pos[node],
-        sec = sec, est = (e[9] == 1 or e[9] == true) or nil }
+        sec = sec, est = (e[9] == 1 or e[9] == true) or nil, art = art }
     end
   end
   -- 19.25 (Sascha Teil 1 Punkt 6): feste Verbindungen von Hand (PAINT_XLINK), die das Werkzeug schon als Kante im Netz
@@ -1112,7 +1128,8 @@ K.ZoneLinks = ZoneLinks
 ------------------------------------------------------------
 -- 6. Planung in einer Zone: Strecke in Yards ueber das Netz (Tabelle t), nil = Luftlinie ist frei oder keine Daten
 ------------------------------------------------------------
-local zdCache, zdN, zdRev = {}, 0, -1
+local zdCache, zdN = {}, 0
+local zdB, zdS, zdP = -1, -1, ""   -- 1.5.00029 (Review R 1.1 Punkt 5): Stand ohne Text
 -- Einstiege ins Netz um einen Punkt: { Stelle in ti, Yards (mal OFF_BAD, wenn die Luftlinie nicht frei ist) }
 -- 19.9: toPt = Zielseite (vom Knoten zum Punkt laufen, wichtig fuer Klippen)
 local function Entries(ui, P, x, y, w, h, F, toPt)
@@ -1151,8 +1168,9 @@ function K.ZoneDist(ui, x1, y1, x2, y2)
     x1, y1, x2, y2 = a, b, c, d
   end
   -- die Route fragt sehr oft (Millionen mal pro Rechnung): zuerst im Speicher nachsehen
-  local rev = (ns.blockRev or 0) .. ":" .. K.SwimF() .. ":" .. K.PlanMode().sig
-  if zdRev ~= rev or zdN > 60000 then zdCache, zdN, zdRev = {}, 0, rev end
+  -- 1.5.00029 (Review R 1.1 Punkt 5): Stand als drei Werte vergleichen statt bei jedem Aufruf einen Text zu bauen
+  local br, sf, pm = ns.blockRev or 0, K.SwimF(), K.PlanMode().sig
+  if zdB ~= br or zdS ~= sf or zdP ~= pm or zdN > 60000 then zdCache, zdN, zdB, zdS, zdP = {}, 0, br, sf, pm end
   local s, t = Key(Cell(x1, y1)), Key(Cell(x2, y2))
   if s == t then return nil end
   -- 19.9: mit Richtung (Klippen gelten nur in eine Richtung, vorher gab die zuerst gefragte Richtung beide vor)
@@ -1398,6 +1416,25 @@ local function EdgeMobs(Q, md, i, fac, gray)
   if lv <= gray then return 0 end
   return n + 2 * (el or 0)
 end
+-- 1.5.00050: Level Abstand der Gegner an Kante i zu Level L (nil ohne Gegner oder ohne Daten)
+local function EdgeDiff(Q, md, i, fac, L)
+  if not (i and i > 0 and L) then return nil end
+  local s = Q.g[md]
+  if not s then return nil end
+  local D = DEC or Dec()
+  if not D then return nil end
+  local c = (i - 1) * 6 + ((fac == "A") and 4 or 1)
+  local n, lv, el = D[byte(s, c) or 0], D[byte(s, c + 1) or 0], D[byte(s, c + 2) or 0]
+  if not (n and n > 0 and lv and lv > 0) then return nil end
+  return lv + (((el or 0) > 0) and (ns.GEFAHR_LV.ELITE or 3) or 0) - L
+end
+K.EdgeDiff = EdgeDiff
+local function LvMul(d)
+  local G = ns.GEFAHR_LV
+  if not d or d < 1 then return 1 end
+  if d >= 8 then return G.F3 or 20 elseif d >= 4 then return G.F2 or 5 end
+  return G.F1 or 1.5
+end
 -- Zusatz Kanten (Nummer negativ):
 --  feste Verbindungen in der Zone zwischen den naechsten Knoten ihrer Enden (Aufzug, Tunnel)
 --  Bruecken aus der Tabelle t: das Netz k1 / k2 hat Luecken, die Tabelle kennt den Weg (Werkzeug Stand 17: in Mulgore
@@ -1510,6 +1547,15 @@ local function Search(Q, md, A, B, opt)
   local jump = opt.jump
   local dist, real, prevE = {}, {}, {}
   local blk = opt.block
+  -- 1.5.00063 (A420): nach dem Verlassen ist das Startgebiet teuer (ns.START_FL_WEG_F), der Weg fuehrt aussen herum
+  local flF = ns.START_FL_WEG_F or 1
+  local flOn = flF > 1 and ns.StartFlGesperrt and Q.ui
+  local flC = flOn and {} or nil
+  local function FlTeuer(v)
+    local r = flC[v]
+    if r == nil then r = ns.StartFlGesperrt(Q.ui, Q.px[v], Q.py[v]) and true or false; flC[v] = r end
+    return r
+  end
   local H = Heap()
   for _, a in ipairs(A) do
     local i = a[1]
@@ -1537,6 +1583,7 @@ local function Search(Q, md, A, B, opt)
           if opt.safe then
             local mobs = EdgeMobs(Q, md, ei, fac, gray)
             if mobs > 0 then c = c + MOB_PEN * mobs end
+            if opt.lvl and ns.GEFAHR_LV.ON then c = c * LvMul(EdgeDiff(Q, md, ei, fac, opt.lvl)) end
           end
           if rset then
             local hit = (md == 1) and rset[ei] or rset[PairKey(E.a[ei], E.b[ei])]
@@ -1544,6 +1591,7 @@ local function Search(Q, md, A, B, opt)
           end
           local nrs = Q.nrset and Q.nrset[md]
           if nrs and nrs[ei] then c = c * Q.nrf end
+          if flOn and Q.px[v] and FlTeuer(v) then c = c * flF end
           local nd = du + c
           if not dist[v] or nd < dist[v] then
             dist[v] = nd
@@ -1681,6 +1729,17 @@ local function Greedy(ui, P, fx, fy, tx, ty, w, h, F)
   end
   len = len + sqrt(((tx - cx) * w) ^ 2 + ((ty - cy) * h) ^ 2)
   pts[#pts + 1] = { tx, ty }
+  -- 1.5.00004 (A017 M88, S 18:39 "nie quer ueber Klippen"): der Notweg zeichnet gerade Stuecke von Knoten zu Knoten. Ist ein
+  -- Stueck nicht frei (Klippe, Wand, tiefes Wasser, Hang), gibt es lieber keinen Weg als einen quer durchs Gelaende
+  if ns.NOTWEG and ns.NOTWEG.STRENG then
+    for k = 2, #pts do
+      local a, b = pts[k - 1], pts[k]
+      if not LineFree(ui, a[1], a[2], b[1], b[2], F) then
+        if ns.TestLog then ns.TestLog("NETZWEG", ("Zone %d %.3f,%.3f nach %.3f,%.3f: Notweg abgelehnt, Stueck %d von %d nicht frei (%.3f,%.3f nach %.3f,%.3f)"):format(ui, fx, fy, tx, ty, k - 1, #pts - 1, a[1], a[2], b[1], b[2])) end
+        return nil
+      end
+    end
+  end
   return pts, len
 end
 
@@ -1821,11 +1880,37 @@ function K.Route(ui, fx, fy, tx, ty)
   end
   local info = { md = md }
   if safe and Q.g[md] then
+    -- 1.5.00050 (Gegner Level im Weg): wie gefaehrlich ist der schnelle Weg? Dann darf der sichere laenger sein
+    local G, maxF = ns.GEFAHR_LV, nil
+    if G.ON then
+      opt.lvl = L
+      local _, ch = Trace(Q, md, endN, prevE)
+      for _, ei in ipairs(ch) do local d = EdgeDiff(Q, md, ei, opt.fac, L); if d and (not maxF or d > maxF) then maxF = d end end
+    end
+    local lim = (maxF and maxF >= (G.UMWEG_AB or 4)) and (G.UMWEG_MAX or 3) or SAFE_MAX
+    local len0 = len
     opt.safe = true
     local e2, p2, l2 = Search(Q, md, A, B, opt)
-    if e2 and l2 <= len * SAFE_MAX then
+    if e2 and l2 <= len * lim then
       if l2 > len + 1 then info.safe = true end
       endN, prevE, len = e2, p2, l2
+    end
+    -- Abstand auf dem genommenen Weg (fuer Warnung und Log), Log einmal je Ziel
+    if G.ON then
+      local _, ch = Trace(Q, md, endN, prevE)
+      local mx
+      for _, ei in ipairs(ch) do local d = EdgeDiff(Q, md, ei, opt.fac, L); if d and (not mx or d > mx) then mx = d end end
+      info.gefahr, info.gefahrSchnell = mx, maxF
+      if maxF and maxF >= (G.UMWEG_AB or 4) and ns.TestLog then
+        local gk = ("%d:%.2f:%.2f:%d"):format(ui, tx, ty, L)
+        ns.gefahrLog = ns.gefahrLog or {}
+        if not ns.gefahrLog[gk] then
+          ns.gefahrLog[gk] = true
+          ns.gefahrN = (ns.gefahrN or 0) + 1
+          ns.TestLog("GEFAHR", ("Zone %d nach %.3f,%.3f: schneller Weg Gegner %d Level drueber, genommen %s Level, Weg mal %.2f"):format(
+            ui, tx, ty, maxF, mx and tostring(mx) or "keine", len / math.max(1, len0)))
+        end
+      end
     end
   end
   local first, chain = Trace(Q, md, endN, prevE)
@@ -1990,6 +2075,16 @@ K.ContMap = ContMap
 local XG = {}
 local xgenHook
 function K.XGen() if xgenHook then xgenHook() end end
+-- 1.5.00002 (M70, M81 S 17.11. 00:13: Zonen Wechsel nur noch ueber S Uebergaenge): ein selbst gelaufener neuer Uebergang
+-- zaehlt nur zwischen Zonen, die schon einen Uebergang der Karte haben, und erst ab EIGEN_TAGE verschiedenen Tagen (sonst
+-- reicht ein Sturz ueber eine Klippe). NUR_LISTE false = wie bis 1.5.00001
+ns.XPASS = { NUR_LISTE = true, EIGEN_TAGE = 2 }
+local function NurListe()
+  if ns.XPASS.NUR_LISTE then return true end
+  if _G.FWW_KARTE_PASS ~= nil then ns.KARTE_PASS = _G.FWW_KARTE_PASS end
+  return ns.KARTE_PASS == "liste"
+end
+K.NurListe = NurListe
 -- selbst gelaufene Uebergaenge, die die Karte nicht kennt (kein Uebergang der Karte zwischen denselben Zonen naeher als
 -- 150 Yards): nur die kommen in den Zonen Graph. Liste { za, ax, ay, zb, bx, by }
 local NOVEL_YD = 150
@@ -2008,11 +2103,16 @@ local function WalkedNovel()
           local bx, by
           if ax and ns.ToMapLoose then bx, by = ns.ToMapLoose(za, ax, ay, zb) end
           if bx then
-            local near = false
+            local near, pair = false, false
             for _, ps in ipairs(P and P.pass or EMPTY) do
-              if Parent(ps.z2) == zb and sqrt(((ps.x - ax) * w) ^ 2 + ((ps.y - ay) * h) ^ 2) < NOVEL_YD then near = true; break end
+              if Parent(ps.z2) == zb then
+                pair = true
+                if sqrt(((ps.x - ax) * w) ^ 2 + ((ps.y - ay) * h) ^ 2) < NOVEL_YD then near = true; break end
+              end
             end
-            if not near then out[#out + 1] = { za, ax, ay, zb, bx, by } end
+            -- 1.5.00002 (M80, M81): mit nur S Liste nie ein neues Zonen Paar (Tausend Nadeln nach Un Goro), erst ab EIGEN_TAGE Tagen
+            local ok = not NurListe() or (pair and (tonumber(c[4]) or 1) >= ns.XPASS.EIGEN_TAGE)
+            if not near and ok then out[#out + 1] = { za, ax, ay, zb, bx, by } end
           end
         end
       end
@@ -2064,7 +2164,11 @@ local function XRev()
   end
   -- neue unbekannte Uebergaenge hoechstens alle 10 Minuten einrechnen (der Graph braucht etwa eine Sekunde)
   local now = GetTime and GetTime() or 0
-  local sf = K.SwimF() .. ":" .. K.PlanMode().sig .. ":" .. ZoneMalus().sig
+  -- 1.5.00029 (Review R 1.1 Punkt 5): Text nur bauen, wenn sich ein Teil geaendert hat
+  local w1, w2, w3 = K.SwimF(), K.PlanMode().sig, ZoneMalus().sig
+  local same = xrv.w1 == w1 and xrv.w2 == w2 and xrv.w3 == w3
+  if not same then xrv.w1, xrv.w2, xrv.w3, xrv.sfs = w1, w2, w3, w1 .. ":" .. w2 .. ":" .. w3 end
+  local sf = xrv.sfs
   if xrv.sl ~= sl or xrv.sf ~= sf or (xrv.ns ~= xrv.n and (not xrv.t or now - xrv.t > 600)) then
     xrv.sl, xrv.ns, xrv.t, xrv.sf = sl, xrv.n, now, sf
     xrv.str = tostring(xrv.n) .. ":" .. (sl and "s" or "f") .. ":" .. sf
@@ -2166,8 +2270,12 @@ local function XBuild(cont, Tick)
           seen[a] = true
           local A1, A2 = Anchor(z, ps.x, ps.y), Anchor(z2, ps.x2, ps.y2)
           -- 19.25: Uebergang mit fester Zeit (Aufzug, 9 Werte): zwei Enden mit fester Strecke wie eine feste Verbindung
+          local swimD = A1 and A2 and not ps.sec and ps.art == "s" and ns.WorldDistXY and ns.WorldDistXY(z, ps.x, ps.y, z2, ps.x2, ps.y2)
           if A1 and A2 and ps.sec then
             lifts[#lifts + 1] = { z = z, z2 = z2, A1 = A1, A2 = A2, d = ps.sec * LIFT_SPEED, est = ps.est }
+          elseif swimD then
+            -- 1.5.00002 (M70): Uebergang schwimmend: feste Strecke, Meter mal (1 + Schwimm Faktor)
+            lifts[#lifts + 1] = { z = z, z2 = z2, A1 = A1, A2 = A2, d = math.max(5, swimD) * (1 + (K.SwimF() or 0)) }
           elseif A1 and A2 then
             local pk = PairKey(z, z2)
             byPair[pk] = byPair[pk] or {}
@@ -2538,6 +2646,72 @@ function K.CrossDist(m1, x1, y1, m2, x2, y2)
   if z1 == z2 then return K.ZoneDist(z1, a1, b1, a2, b2) end
   return PlanCross(z1, a1, b1, z2, a2, b2)
 end
+-- 1.5.00002 (M80, S Log 17.11. 002655: Tausend Nadeln nach Un Goro als Luftlinie ueber die gesperrte Grenze): kennt das
+-- Netz die Stelle nicht (Punkt in einem abgetrennten Netz Stueck), geht der Notweg in der Zone gerade zum naechsten
+-- Uebergang und ab dort ueber den Zonen Graph, nie gerade ueber eine Grenze. Gibt Strecke, Zone und Punkt am ersten
+-- und am letzten Uebergang zurueck, nil = auch der Graph kennt keinen Weg
+ns.NOTWEG = { ZONE_F = 1.5, STRENG = true }   -- 1.5.00004 STRENG: Notweg nur mit freien Stuecken (Greedy)
+-- 1.5.00002 (NAVI_WEG Log): hat die Karte zwischen zwei Zonen einen Uebergang (xpass, Aufzug)? nil = Zone ohne Daten
+function K.PairHasPass(z1, z2)
+  z1, z2 = Parent(z1), Parent(z2)
+  if not (z1 and z2) then return nil end
+  if z1 == z2 then return true end
+  local P = K.HasZone(z1) and K.Plan(z1)
+  if not P then return nil end
+  for _, ps in ipairs(P.pass or EMPTY) do if Parent(ps.z2) == z2 then return true end end
+  return false
+end
+-- 1.5.00115 (A536, Navi Ziel im Berg): Uebergaenge der Zone ui, deren Ende in ui hoechstens maxYd vom Punkt x,y weg ist.
+-- Gibt { { z, x, y, z2, x2, y2, d }, ... } nach Abstand, z = ui (Ende in dieser Zone), z2 = andere Zone
+function K.PassesNear(ui, x, y, maxYd)
+  ui = Parent(ui)
+  if not (ui and x and y and K.HasZone(ui)) then return {} end
+  local P = K.Plan(ui)
+  if not P then return {} end
+  local w, h = Yards(ui)
+  local out = {}
+  for _, ps in ipairs(P.pass or EMPTY) do
+    if ps.x and ps.y and ps.z2 and ps.x2 and ps.y2 then
+      local d = sqrt(((ps.x - x) * w) ^ 2 + ((ps.y - y) * h) ^ 2)
+      if d <= (maxYd or 900) then out[#out + 1] = { z = ui, x = ps.x, y = ps.y, z2 = ps.z2, x2 = ps.x2, y2 = ps.y2, d = d } end
+    end
+  end
+  table.sort(out, function(a, b) return a.d < b.d end)
+  return out
+end
+function K.CrossLoose(m1, x1, y1, m2, x2, y2)
+  if not (m1 and m2 and x1 and x2) then return nil end
+  local z1, a1, b1 = OnZone(m1, x1, y1)
+  local z2, a2, b2 = OnZone(m2, x2, y2)
+  if not (z1 and z2) or z1 == z2 then return nil end
+  if not (K.HasZone(z1) and K.HasZone(z2)) then return nil end
+  local cont = ContMap(z1)
+  if not cont or cont ~= ContMap(z2) then return nil end
+  local g = XGraph(cont)
+  if not (g and g.nodes) then return nil end
+  local U, V = g.byZone[z1], g.byZone[z2]
+  if not (U and V and #U > 0 and #V > 0) then return nil end
+  local w1, h1 = Yards(z1)
+  local w2, h2 = Yards(z2)
+  local f = ns.NOTWEG.ZONE_F
+  local best, bu, bv
+  for _, u in ipairs(U) do
+    local au = u.at[z1]
+    local du = au and sqrt(((au.x - a1) * w1) ^ 2 + ((au.y - b1) * h1) ^ 2) * f
+    if du and (not best or du < best) then
+      for _, v in ipairs(V) do
+        local av = v.at[z2]
+        local mid = av and DV(g, u.id, v.id)
+        if mid then
+          local t = du + mid + sqrt(((av.x - a2) * w2) ^ 2 + ((av.y - b2) * h2) ^ 2) * f
+          if not best or t < best then best, bu, bv = t, au, av end
+        end
+      end
+    end
+  end
+  if not best then return nil end
+  return best, z1, bu.x, bu.y, z2, bv.x, bv.y
+end
 
 -- Pfeil: welcher Uebergang ist der erste auf dem besten Weg? In der zusammengelegten Gruppe der beste einzelne
 -- (Weg bis dahin plus Weg danach in der naechsten Zone). Punkt auf der Karte m1 oder nil.
@@ -2852,6 +3026,23 @@ end
 -- mehr als FOLLOW_DRIFT neben dem Weg bist (sonst bleibt der Weg, der Pfeil soll nicht hin und her springen)
 -- 20.3 (abs pfeil_weg ABG K 14:24, P14): FOLLOW_OFF 35 statt 60, Pfeil reagiert schneller auf Abweichung
 local FOLLOW_NEAR, FOLLOW_OFF, FOLLOW_AGE, FOLLOW_DRIFT = 12, 35, 30, 25
+-- 1.5.00082 (S 01.12. 01:51 bis 02:17, Notizen Teldrassil 75 und Mulgore 41): ausserhalb von Staedten immer das Wegnetz, auch wenn
+-- die Luftlinie laut Gelaende Feldern frei ist. Gerade nur fuer das letzte Stueck (unter NETZ_IMMER_YD) oder wenn der Netz Weg viel
+-- laenger ist als die Luftlinie (NETZ_IMMER_FAKTOR mal plus NETZ_IMMER_PLUS). Schalter ns.NETZ_IMMER = false wie vorher (nur bei
+-- verbauter Luftlinie). Vorher lief der Pfeil ueber falsch freie Felder gerade (Berg, Hoehle ohne Eingang), die Sim ebenso
+local NETZ_IMMER_YD, NETZ_IMMER_FAKTOR, NETZ_IMMER_PLUS = 80, 2.5, 150
+local NAH_ZIEL_YD = 400
+-- 1.5.00084: Grund, warum der Pfeil ohne Netz Weg ist, einmal je Ziel und Grund ins Log (NAVI_GRUND), Zaehler ns.naviGrund
+local grundLetzt = nil
+local function NaviGrund(z, tx, ty, g, luft, L)
+  K.letzterGrund_tmp = g
+  ns.naviGrund = ns.naviGrund or {}
+  local k = ("%d:%.3f:%.3f:%s"):format(z or 0, tx or 0, ty or 0, g)
+  if k == grundLetzt then return end
+  grundLetzt = k
+  ns.naviGrund[g] = (ns.naviGrund[g] or 0) + 1
+  if ns.TestLog then ns.TestLog("NAVI_GRUND", ("%s, Ziel %s %.3f,%.3f, Luftlinie %d yd%s"):format(g, tostring(z), tx or 0, ty or 0, math.floor(luft or 0), L and (", Netz Weg %d yd"):format(math.floor(L)) or "")) end
+end   -- 1.5.00083: Knoten am Ziel fuer den Netz Weg, wenn das Netz das Ziel selbst nicht erreicht
 local function SegDist(px, py, ax, ay, bx, by, w, h)
   local ux, uy = (bx - ax) * w, (by - ay) * h
   local vx, vy = (px - ax) * w, (py - ay) * h
@@ -2861,27 +3052,93 @@ local function SegDist(px, py, ax, ay, bx, by, w, h)
   local dx, dy = vx - ux * t, vy - uy * t
   return sqrt(dx * dx + dy * dy), t
 end
+-- 1.5.00087 (A455 2, S Ja 11:17): dritte Schicht "Anbindung" (Werkzeug anbindung_bauen, Daten Karte\FWW_Anbindung.lua): kurze
+-- Punkt Ketten von einem Netz Knoten zu Zielen, die Netz und Luftlinie nicht erreichen (Geber, Quest Gebiete, Hoehlen).
+-- Nur als letztes Stueck: Netz bis zum Knoten, dann die Kette. Stehst du schon an der Kette, geht es dort weiter.
+-- Schalter ns.ANBINDUNG = false: aus (wie 00086)
+local ANBX = { c = {}, r = 0.006, nah = 40 }   -- eine lokale Variable (Lua Grenze 200 im Hauptteil)
+function ANBX.Lese(z)
+  local ANB = ANBX.c
+  local a = ANB[z]
+  if a ~= nil then return a end
+  local s = FWW_ANBINDUNG and FWW_ANBINDUNG[z]
+  local D = Dec()
+  if not (type(s) == "string" and D) then ANB[z] = false; return false end
+  local l = {}
+  for nd, pt in s:gmatch("(%d+):([^;]+)") do
+    local pts = {}
+    for p = 1, #pt - 3, 4 do
+      local a1, a2, b1, b2 = D[byte(pt, p)], D[byte(pt, p + 1)], D[byte(pt, p + 2)], D[byte(pt, p + 3)]
+      if a1 and a2 and b1 and b2 then pts[#pts + 1] = { (a1 * 90 + a2) / 1000, (b1 * 90 + b2) / 1000 } end
+    end
+    if #pts > 0 then l[#l + 1] = { n = tonumber(nd), pts = pts } end
+  end
+  ANB[z] = l
+  return l
+end
+function ANBX.Route(z, zx, zy, tx, ty, w, h)
+  if ns.ANBINDUNG == false then return nil end
+  local ANB_R, ANB_NAH = ANBX.r, ANBX.nah
+  local l = ANBX.Lese(z)
+  if not l then return nil end
+  local e, bd
+  for _, c in ipairs(l) do
+    local q = c.pts[#c.pts]
+    local d = math.abs(q[1] - tx) + math.abs(q[2] - ty)
+    if d < ANB_R and (not bd or d < bd) then e, bd = c, d end
+  end
+  if not e then return nil end
+  local Q = K.Net(z)
+  local nx, ny = Q and Q.px[e.n], Q and Q.py[e.n]
+  if not nx then return nil end
+  -- schon an der Kette (oder am Knoten): ab dem naechsten Punkt weiter
+  local kette = { { nx, ny } }
+  for i = 1, #e.pts do kette[#kette + 1] = e.pts[i] end
+  for i = #kette - 1, 1, -1 do
+    local q = kette[i]
+    if sqrt(((q[1] - zx) * w) ^ 2 + ((q[2] - zy) * h) ^ 2) < ANB_NAH then
+      local out = { { zx, zy } }
+      for j = i + 1, #kette do out[#out + 1] = kette[j] end
+      ns.naviAnbindung = (ns.naviAnbindung or 0) + 1
+      return out
+    end
+  end
+  local p2 = K.Route(z, zx, zy, nx, ny)
+  if not (p2 and #p2 > 1) then return nil end
+  local out = {}
+  for i = 1, #p2 do out[i] = p2[i] end
+  for i = 1, #e.pts do out[#out + 1] = e.pts[i] end
+  ns.naviAnbindung = (ns.naviAnbindung or 0) + 1
+  return out
+end
 -- naechster Punkt fuer den Pfeil auf der Karte m: x, y, oder nil, "free" (Luftlinie ist frei) oder nil, "fail"
 function K.FollowNext(m, px, py, gx, gy)
   local z, zx, zy = OnZone(m, px, py)
   local _, tx, ty = OnZone(m, gx, gy)
-  if not (z and tx) or not K.HasZone(z) then return nil, "fail" end
+  if not (z and tx) or not K.HasZone(z) then K.letzterGrund = K.letzterGrund_tmp or "fail"; K.letzterGrund_tmp = nil; return nil, "fail" end
   local F = ns.Felder(z)
   local now = GetTime and GetTime() or 0
   local w, h = Yards(z)
   -- 19.5: Luftlinie durch eine feindliche Hauptstadt zaehlt nicht als frei
   local through = SegHostile(z, zx, zy, tx, ty) and not (K.HostileCity(z, zx, zy) or K.HostileCity(z, tx, ty))
+  local luft = sqrt(((tx - zx) * w) ^ 2 + ((ty - zy) * h) ^ 2)
+  local netzImmer = ns.NETZ_IMMER ~= false and luft > NETZ_IMMER_YD and not (K.InCity and K.InCity(z, zx, zy))
+  local frei = false
   if not through and LineFree(z, zx, zy, tx, ty, F) then
-    follow = nil
-    lastFree = { z = z, tx = tx, ty = ty, t = now, x = zx, y = zy }
-    return nil, "free"
+    if not netzImmer then
+      follow = nil
+      lastFree = { z = z, tx = tx, ty = ty, t = now, x = zx, y = zy }
+      NaviGrund(z, tx, ty, luft <= NETZ_IMMER_YD and "kurz" or "netz_aus", luft)
+      K.letzterGrund = K.letzterGrund_tmp or "free"; K.letzterGrund_tmp = nil; return nil, "free"
+    end
+    frei = true
   end
   -- eben war die Luftlinie noch frei (unter 4 Sekunden und 30 Yards): dabei bleiben, sonst springt der Pfeil am Rand
   -- eines Berges hin und her
   local lf = lastFree
-  if lf and lf.z == z and math.abs(lf.tx - tx) < 0.002 and math.abs(lf.ty - ty) < 0.002 and now - lf.t < 4
+  if lf and not netzImmer and lf.z == z and math.abs(lf.tx - tx) < 0.002 and math.abs(lf.ty - ty) < 0.002 and now - lf.t < 4
     and sqrt(((lf.x - zx) * w) ^ 2 + ((lf.y - zy) * h) ^ 2) < 30 then
-    return nil, "free"
+    K.letzterGrund = K.letzterGrund_tmp or "free"; K.letzterGrund_tmp = nil; return nil, "free"
   end
   local f = follow
   -- 19.27: aendert sich, wie tief du springen darfst (Leben, Schalter, Geist), gleich neu rechnen
@@ -2915,8 +3172,40 @@ function K.FollowNext(m, px, py, gx, gy)
     else f.i = bi end
   end
   if not fresh then
-    local pts = K.Route(z, zx, zy, tx, ty)
-    if not pts then follow = nil; return nil, "fail" end
+    local pts = ANBX.Route(z, zx, zy, tx, ty, w, h)
+    if pts then NaviGrund(z, tx, ty, "anbindung", luft) else pts = K.Route(z, zx, zy, tx, ty) end
+    -- 1.5.00083 (S 01.12., NAVI_KEINWEG Mulgore Gerber Hoehle, Teldrassil Ban'ethil): findet das Netz keinen Weg bis zum Ziel
+    -- (Ziel in einer Hoehle oder weit weg vom Netz), dann ueber das Netz zum Knoten am naechsten am Ziel (bis NAH_ZIEL_YD) und
+    -- erst ab dort gerade. Vorher ging der Pfeil dann vom Start an gerade
+    if not pts and ns.NETZ_IMMER ~= false then
+      local Q = K.Net(z)
+      if Q and Q.bk then
+        local nl = Near(Q.bk, Q.px, Q.py, tx, ty, w, h, 3, nil, NAH_ZIEL_YD)
+        table.sort(nl, function(p, q) return p[2] < q[2] end)
+        for _, e in ipairs(nl) do
+          local nx, ny = Q.px[e[1]], Q.py[e[1]]
+          if sqrt(((nx - zx) * w) ^ 2 + ((ny - zy) * h) ^ 2) > NETZ_IMMER_YD then
+            local p2 = K.Route(z, zx, zy, nx, ny)
+            if p2 and #p2 > 1 then
+              local cp = {}
+              for i = 1, #p2 do cp[i] = p2[i] end
+              cp[#cp + 1] = { tx, ty }
+              pts = cp
+              ns.naviNahKnoten = (ns.naviNahKnoten or 0) + 1
+              NaviGrund(z, tx, ty, "knoten_am_ziel", luft)
+              break
+            end
+          end
+        end
+      end
+    end
+    if not pts then follow = nil; NaviGrund(z, tx, ty, frei and "keine_route_frei" or "keine_route", luft); if frei then K.letzterGrund = K.letzterGrund_tmp or "free"; K.letzterGrund_tmp = nil; return nil, "free" end; K.letzterGrund = K.letzterGrund_tmp or "fail"; K.letzterGrund_tmp = nil; return nil, "fail" end
+    -- 1.5.00082: Netz Weg viel laenger als die freie Luftlinie (Ziel mitten auf einer Wiese weit weg vom Netz): gerade
+    if frei then
+      local L, qx, qy = 0, zx, zy
+      for i = 2, #pts do L = L + sqrt(((pts[i][1] - qx) * w) ^ 2 + ((pts[i][2] - qy) * h) ^ 2); qx, qy = pts[i][1], pts[i][2] end
+      if L > luft * NETZ_IMMER_FAKTOR + NETZ_IMMER_PLUS then follow = nil; NaviGrund(z, tx, ty, "faktor", luft, L); K.letzterGrund = K.letzterGrund_tmp or "free"; K.letzterGrund_tmp = nil; return nil, "free" end
+    end
     -- 19.30 (Hysterese): ist der alte Weg ab hier hoechstens 15 % (plus 30 Yards) laenger als der neue, bleibt der alte.
     -- Sonst kippt der Pfeil zwischen zwei fast gleich guten Wegen hin und her (Sumpfland Sued mit Sprungstellen: zwei
     -- Wege mit je 2 Spruengen, der Pfeil zeigte abwechselnd nach Osten und Westen)
@@ -2961,7 +3250,7 @@ function K.FollowNext(m, px, py, gx, gy)
     end
   end
   local q = f.pts[j]
-  if not q then return nil, "fail" end
+  if not q then K.letzterGrund = K.letzterGrund_tmp or "fail"; K.letzterGrund_tmp = nil; return nil, "fail" end
   -- 19.27: ein Sprung (Landepunkt mit jump) bis zum Ziel des Pfeils und du bist nah an der Kante oben: Hinweis
   for k = f.i + 1, math.min(j, #f.pts) do
     local p = f.pts[k]
@@ -2977,7 +3266,7 @@ function K.FollowNext(m, px, py, gx, gy)
     end
   end
   local x, y = q[1], q[2]
-  if z ~= m and ns.ToMap then x, y = (ns.ToMapFree or ns.ToMap)(z, x, y, m); if not x then return nil, "fail" end end
+  if z ~= m and ns.ToMap then x, y = (ns.ToMapFree or ns.ToMap)(z, x, y, m); if not x then K.letzterGrund = K.letzterGrund_tmp or "fail"; K.letzterGrund_tmp = nil; return nil, "fail" end end
   return x, y
 end
 function K.FollowReset() follow = nil; lastFree = nil; jumpNear = 0; jumpLand = nil end
@@ -3270,7 +3559,13 @@ local function LodTake()
   ns.KARTE_RAW = ns.KARTE_RAW or {}
   local n = 0
   for z, v in pairs(g) do
-    if type(z) == "number" and ns.KARTE_RAW[z] == nil then ns.KARTE_RAW[z] = v; noZone[z] = nil; n = n + 1 end
+    -- 1.5.00086 (B 01.12.): nur echte Zonen Daten (Text oder Tabelle) nehmen. Ein Platzhalter (true, zb aus einem alten
+    -- Daten Addon oder dem Sim, steht in KARTE_SAVE.raw) hat sonst die Zone belegt, LoadCont hielt sie fuer "da" und hat sie
+    -- nie geladen: Brachland 1413 ohne Karte, Pfeil Luftlinie (00085 NAVI_NIL keine_zone)
+    local alt = ns.KARTE_RAW[z]
+    if type(z) == "number" and (type(v) == "string" or type(v) == "table") and type(alt) ~= "string" and type(alt) ~= "table" then
+      ns.KARTE_RAW[z] = v; noZone[z] = nil; ICACHE[z] = nil; n = n + 1
+    end
   end
   _G.FWW_AUTO_KARTE_RAW = ns.KARTE_SAVE and ns.KARTE_SAVE.raw or nil
   return n
@@ -3287,8 +3582,10 @@ function K.LoadCont(cont, why)
   local got, miss = {}, {}
   for z, name in pairs(L) do
     -- 1.5b (Pr 01:25): Zone schon da (zb von einem frueheren Laden oder im Sim): Zustand "da", damit LodState vollstaendig ist
-    if type(z) == "number" and not K.LOD.state[z] and ns.KARTE_RAW and ns.KARTE_RAW[z] then K.LOD.state[z] = "da" end
-    if type(z) == "number" and type(name) == "string" and not K.LOD.state[z] and not (ns.KARTE_RAW and ns.KARTE_RAW[z])
+    local da = ns.KARTE_RAW and ns.KARTE_RAW[z]
+    da = type(da) == "string" or type(da) == "table"
+    if type(z) == "number" and not K.LOD.state[z] and da then K.LOD.state[z] = "da" end
+    if type(z) == "number" and type(name) == "string" and not K.LOD.state[z] and not da
       and ContMap(z) == cont then
       -- im Release heisst der Ordner <Haupt Addon>_Z<zone> (release_paket benennt um): Vorsilbe vom eigenen Addon Namen
       local addonName = (type(ADDON) == "string" and ADDON ~= "") and ADDON or "ForeverWegweiser"

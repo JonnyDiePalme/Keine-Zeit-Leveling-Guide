@@ -52,10 +52,19 @@ end
 local function MissG(e)
   if type(e) ~= "table" or type(e.name) ~= "string" then return nil end
   local m, x, y = Pos(e)
-  return { name = e.name, obj = e.objekt == true or nil, map = m, x = x, y = y, innen = type(e.innen) == "string" and e.innen or nil }
+  return { name = e.name, obj = e.objekt == true or nil, map = m, x = x, y = y, innen = type(e.innen) == "string" and e.innen or nil,
+    npc = tonumber(e.npc) }   -- 1.5.00011: NPC Nummer (ATT), Name kommt dann von Questie
 end
 
 -- Teil "alle", dann der Teil vom laufenden Client (era oder forever) ersetzt den Eintrag fuer dieselbe Nummer
+local mergeOnly = false
+-- 1.5.00011: Liste von Volk oder Klassen Nummern zu einer Maske (Bit = Nummer minus 1)
+local function MaskOf(list)
+  if type(list) ~= "table" then return nil end
+  local m = 0
+  for _, id in ipairs(list) do if type(id) == "number" and id >= 1 and id <= 40 then m = m + 2 ^ (id - 1) end end
+  return m > 0 and m or nil
+end
 local function Take(part)
   if type(part) ~= "table" then return end
   if type(part.quest) == "table" then
@@ -67,13 +76,19 @@ local function Take(part)
           -- 1.4zzq (M54, Pr BER 13:25): seiten = "Beide" ueberschreibt die Rassen Maske von Questie (zb Hallen der Thane, 95140)
           both = (e.seiten == "Beide" or e.seiten == "beide") or nil,
           fq = MissQ(e.fehlt_quest), fg = MissG(e.fehlt_geber),
+          -- 1.5.00008 (A079): fehlende Abgabe (Name, objekt, map, x, y), gleich wie fehlt_geber
+          fa = MissG(e.fehlt_abgabe),
+          -- 1.5.00011 (A095, ATT): Vorquests ersetzen (statt Questie), Volk und Klasse Masken (statt Questie)
+          preRepl = List(e.vorquest_ersetzen), raceMask = MaskOf(e.rassen), classMask = MaskOf(e.klassen),
           -- 1.4ze (P197): Fest Quest, die in Questies Fest Liste fehlt (Wert = Name vom Fest oder true)
           fest = (e.fest == true or (type(e.fest) == "string" and e.fest ~= "")) and e.fest or nil,
           -- 1.5a (Q1, Pr 01:50): min_level = Mindest Level fuer die Planung (hoeher als Questie, zb Ziel neben starken Gegnern)
           minL = (type(e.min_level) == "number" and e.min_level > 1) and math.floor(e.min_level) or nil }
-        if t.skip or t.noFoe or t.noLvl or t.pre or t.timer or t.fac or t.both or t.fq or t.fg or t.fest or t.minL then
-          if not DK.quest[id] then DK.nQ = DK.nQ + 1 end
-          DK.quest[id] = t
+        if t.skip or t.noFoe or t.noLvl or t.pre or t.timer or t.fac or t.both or t.fq or t.fg or t.fa or t.fest or t.minL or t.preRepl or t.raceMask or t.classMask then
+          local alt = DK.quest[id]
+          if not alt then DK.nQ = DK.nQ + 1; DK.quest[id] = t
+          elseif mergeOnly then for k, v in pairs(t) do if alt[k] == nil then alt[k] = v end end   -- Polestar: nur ergaenzen
+          else DK.quest[id] = t end
         end
       end
     end
@@ -135,6 +150,33 @@ do
     end)
     if not ok then DK.quest, DK.item, DK.npc, DK.nQ, DK.nI, DK.nN, DK.bad = {}, {}, {}, 0, 0, 0, true end
   end
+  -- 1.5.00008 (A079): Ergaenzung aus Polestar (Daten\FWW_Daten_Polestar.lua), nie ueber vorhandene Eintraege
+  -- 1.5.00011 (A095): Ergaenzung aus ATT (Daten\FWW_Daten_ATT.lua), ebenso nur ergaenzen, Schalter ns.ATT_DK
+  local att = rawget(_G, "FWW_DATEN_ATT")
+  _G.FWW_DATEN_ATT = nil
+  if type(att) == "table" and ns.ATT_DK ~= false and not (type(scen) == "table" and scen.ohneDatenKorrektur) then
+    mergeOnly = true
+    pcall(function() Take(att.alle); Take(att.forever) end)
+    mergeOnly = false
+    -- A095 2: altQuests und Breadcrumb Ziele als zusaetzliche "exclusiveTo" (nicht beide planen, Hinweis Quest nur
+    -- solange ihr Ziel nicht schon geplant oder erledigt ist)
+    DK.excl = {}
+    for id, e in pairs(type(att.alt_brot) == "table" and att.alt_brot or {}) do
+      if type(id) == "number" and type(e) == "table" then
+        local l = {}
+        for _, x in ipairs(type(e.alt) == "table" and e.alt or {}) do if type(x) == "number" then l[#l + 1] = x end end
+        for _, x in ipairs(type(e.brotkrume_zu) == "table" and e.brotkrume_zu or {}) do if type(x) == "number" then l[#l + 1] = x end end
+        if #l > 0 then DK.excl[id] = l end
+      end
+    end
+  end
+  local ps = rawget(_G, "FWW_DATEN_POLESTAR")
+  _G.FWW_DATEN_POLESTAR = nil
+  if type(ps) == "table" and not (type(scen) == "table" and scen.ohneDatenKorrektur) then
+    mergeOnly = true
+    pcall(function() Take(ps.alle); Take(ps.forever) end)
+    mergeOnly = false
+  end
   -- 19.33 (Koordination 08:02, Teil A 19.31: alle 7 Ueber Fenster Faelle): NPC 1140 ist das Objekt Ziel "Turm von
   -- Althalaxx", kein echter Gegner (Questie fuehrt es mit Level 123). Fest drin, bis die Daten Datei es als
   -- npc[1140].kein_gegner fuehrt, und auch ohne Daten Datei
@@ -171,6 +213,36 @@ function ns.DKGiver(qid, qHas)
   if ns.DKLog then ns.DKLog("Quest", qid, "fehlt_geber aus Korrektur") end
   return g
 end
+-- 1.5.00011 (A095, ATT): Klassen Maske statt Questie, und ob die Volk/Klasse Werte aus ATT kommen (dann zaehlt das Questie
+-- "nicht machbar" nicht mehr, das prueft Volk und Klasse mit seinen eigenen Masken)
+local exclMemo = {}
+function ns.DKExcl(qid, ex)
+  local add = ns.ATT_DK ~= false and DK.excl and qid and DK.excl[qid]
+  if not add then return ex end
+  local m = exclMemo[qid]
+  if m and m.src == ex then return m.out end
+  local out, seen = {}, {}
+  for _, x in ipairs(type(ex) == "table" and ex or {}) do if not seen[x] then seen[x] = true; out[#out + 1] = x end end
+  for _, x in ipairs(add) do if not seen[x] then seen[x] = true; out[#out + 1] = x end end
+  exclMemo[qid] = { src = ex, out = out }
+  return out
+end
+function ns.DKClasses(qid, rc)
+  local e = qid and DK.quest[qid]
+  if e and e.classMask and ns.ATT_DK ~= false then return e.classMask end
+  return rc
+end
+function ns.DKAttMask(qid)
+  local e = qid and DK.quest[qid]
+  return e and (e.raceMask or e.classMask) and ns.ATT_DK ~= false and true or false
+end
+-- 1.5.00008 (A079): Abgabe aus der Korrektur, wenn Questie keine Abgabe mit Ort hat
+function ns.DKTurnIn(qid)
+  local e = qid and DK.quest[qid]
+  if not (e and e.fa) then return nil end
+  if ns.DKLog then ns.DKLog("Quest", qid, "fehlt_abgabe aus Korrektur") end
+  return e.fa
+end
 -- 1.3p (P96, Daten 12): fraktion fuer Quests ohne Rassen Maske in Questie (zb 1198, Questgeber nur in Darnassus). Gibt die
 -- Maske zurueck, die ueberall statt requiredRaces gilt: eigene Maske von Questie bleibt, sonst die alten Voelker der Seite
 -- (Forever Voelker ueber ns.RaceOK und die Fraktion). Bits: Volk Id minus 1
@@ -179,6 +251,7 @@ local DK_FAC_MASK = {}
 for f, ids in pairs(DK_FAC_RACES) do local m = 0; for _, r in ipairs(ids) do m = m + 2 ^ (r - 1) end; DK_FAC_MASK[f] = m end
 function ns.DKRaces(qid, rr)
   local e = qid and DK.quest[qid]
+  if e and e.raceMask and ns.ATT_DK ~= false then return e.raceMask end   -- 1.5.00011 (ATT)
   if e and e.both then
     if ns.DKLog then ns.DKLog("Quest", qid, "seiten Beide") end
     return 0
@@ -202,6 +275,7 @@ end
 local preMemo = {}
 function ns.DKPreSingle(qid, single)
   local e = qid and DK.quest[qid]
+  if e and e.preRepl and ns.ATT_DK ~= false then return nil end   -- 1.5.00011 (ATT): Vorquests kommen aus preRepl (alle noetig)
   if not (e and e.pre) then return single end
   local m = preMemo[qid]
   if m and m.src == single then return m.out end
@@ -218,6 +292,8 @@ end
 -- Ohne negative Id kommt die Liste von Questie unveraendert zurueck
 local grpMemo = {}
 function ns.DKPreGroup(qid, group)
+  local ea = qid and DK.quest[qid]
+  if ea and ea.preRepl and ns.ATT_DK ~= false then return ea.preRepl end   -- 1.5.00011 (ATT)
   if type(group) ~= "table" then return group end
   local neg = false
   for _, id in ipairs(group) do if type(id) == "number" and id < 0 then neg = true; break end end

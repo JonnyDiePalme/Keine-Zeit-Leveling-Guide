@@ -1,0 +1,15 @@
+Keine Zeit Leveling Guide, Herkunft der mitgelieferten Daten
+
+StartDrops.lua (Drop Chance der Items, die eine Quest starten) ist aus der Polestar forever-db gerechnet
+(https://github.com/fitzforge/polestar, Datei data/item_source.jsonl).
+Daten\FWW_Daten_Polestar.lua (fehlende Questgeber und Abgaben mit Ort) ist aus derselben forever-db gerechnet
+(quest_start, quest_end, spawn, ui_map).
+Daten\FWW_Quest_Belohnung.lua (Belohnungen der Dungeon und Raid Quests) ist aus derselben forever-db gerechnet (quest_reward, quest). Die Polestar Datenbank steht unter GPL 3,
+ihre eigene Schicht (mechanic, step, note) unter CC BY 4.0. Polestar nennt als Quellen: EG Link (Efficient Games,
+CC BY 4.0), CMaNGOS classic-db (GPL 3), VMaNGOS ueber pfQuest und Factoruide (GPL 2 oder spaeter), ForeverTDB (GPL 2),
+QuestieDB (Questie Team), die World of Warcraft: Forever Client Tabellen und pfQuest (MIT).
+Daten\FWW_Daten_ATT.lua (Questgeber, Vorquests, Volk und Klasse fuer einzelne Quests) ist aus AllTheThings gerechnet
+(ATT 5.4.14, db Camelot fuer WoW Forever). AllTheThings steht unter der MIT Lizenz, Copyright (c) 2026 AllTheThings WoW Addon.
+Der vollstaendige MIT Lizenztext liegt in LICENSE-ATT.txt (Kopie der LICENSE Datei aus dem ATT Ordner).
+Namen von Quests, NPCs und Gegenstaenden gehoeren Blizzard Entertainment.
+Dieses Addon steht unter GPL 3.0 oder spaeter (siehe LICENSE.txt).

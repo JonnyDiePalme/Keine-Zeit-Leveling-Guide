@@ -551,6 +551,12 @@ end
 -- 1.4zu (M44, S 23:33 Hinterland: "das war kein sturtz ich wurde getoetet durch gegner"): im Kampf (oder bis 5 s danach)
 -- gestorben zaehlt nur als Sturz, wenn der Fall selbst viel Schaden machte (Gegner werfen dich auch mal hoch oder du springst)
 local function OnDeath()
+  -- 1.5.00031 (A258 V1): Tod gegen ein Ziel ueber dir senkt die Gegner Grenze
+  if ns.GEGNER and ns.GEGNER.AN and UnitExists and Plain(ns.Api.U(UnitExists, "target")) then
+    local ml = Plain(UnitLevel("target"))
+    local L = UnitLevel("player") or 1
+    if ml and ml > L then ns.FoeUpLearn(false) end
+  end
   if fall.map and not fall.boat and (fall.active or (fall.landed and GetTime() - fall.landed < 3)) then
     local maxHp = Plain(UnitHealthMax("player")) or 1
     local fight = ns.combatT and GetTime() - ns.combatT < 5
@@ -868,19 +874,32 @@ end
 -- Schlafsack (Well-Rested, Zauber 429959) +1 % je Stapel (hoechstens 3), auf Kill und Quest XP, haelt 1 bis 2 Stunden.
 -- Die Route rechnet jeden Buff nur fuer die Zeit ein, die er noch laeuft (ns.XPBuffs), nicht fuer den ganzen Weg.
 local FOOD_PCT, BAG_PCT, BAG_MAX = 0.05, 0.01, 3
+-- 1.5.00036 (A305 5): Buff Abfrage nur noch in pcall. Auf Forever kann GetAuraDataByIndex "secret while tainted" werfen,
+-- und Felder koennen geheim sein (issecretvalue). Dann wird das Feld leer gelassen, ein Fehler beendet die Schleife ohne Fehler Meldung
 local function Auras()
   local out, i = {}, 1
-  while i <= 40 do
-    local name, count, expires, sid, icon
+  local function Frei(v)
+    if v ~= nil and issecretvalue then
+      local ok, s = pcall(issecretvalue, v)
+      if not ok or s then return nil end
+    end
+    return v
+  end
+  local function Eins(j)
     if C_UnitAuras and C_UnitAuras.GetAuraDataByIndex then
-      local a = C_UnitAuras.GetAuraDataByIndex("player", i, "HELPFUL")
-      if not a then break end
-      name, count, expires, sid, icon = a.name, a.applications, a.expirationTime, a.spellId, a.icon
+      local a = C_UnitAuras.GetAuraDataByIndex("player", j, "HELPFUL")
+      if not a then return false end
+      return true, Frei(a.name), Frei(a.applications), Frei(a.expirationTime), Frei(a.spellId), Frei(a.icon)
     elseif UnitBuff then
-      local n, ic, c, _, _, e, _, _, _, id = UnitBuff("player", i)
-      if not n then break end
-      name, count, expires, sid, icon = n, c, e, id, ic
-    else break end
+      local n, ic, c, _, _, e, _, _, _, id = UnitBuff("player", j)
+      if not n then return false end
+      return true, Frei(n), Frei(c), Frei(e), Frei(id), Frei(ic)
+    end
+    return false
+  end
+  while i <= 40 do
+    local ok, da, name, count, expires, sid, icon = pcall(Eins, i)
+    if not ok or not da then break end
     out[#out + 1] = { name = name, count = count, expires = expires, id = sid, icon = icon }
     i = i + 1
   end
@@ -1103,6 +1122,36 @@ local function MatchOrdered(m, pat, order)
   return out[1], out[2]
 end
 
+-- 1.5.00031 (A258 V3): Log Zeile GRIND bei Start, Level Up und alle 30 Min. Grind Massstab wie im Planer (ns.KillRate):
+-- XP und Kills je Stunde, killN, gemessen ja/nein, Quelle (Breakdown = gemessene Kaempfe, Gap = Abstand der Kills,
+-- Schaetzung = Klasse und Level). Dazu, ob das Kill Muster die XP Meldungen im Client trifft (Forever deutsch pruefen)
+ns.GRIND_MSG = { n = 0, kill = 0, bsp = nil }
+function ns.GrindLog(why)
+  if not (ns.TestLog and db and db.stats) then return end
+  local L = ns.simLevel or UnitLevel("player") or 1
+  local s = Bucket()
+  local quelle = (ns.KillBreakdown and ns.KillBreakdown(0)) and "Breakdown"
+    or ((s.killN and s.killN >= 8 and s.killGapAvg and s.killGapAvg > 0) and "Gap" or "Schaetzung")
+  local xph, gem = KillRate(L)
+  local ks = ns.KillSeconds and ns.KillSeconds(0) or 0
+  local G = ns.GRIND_MSG
+  local _, klasse = UnitClass("player")
+  -- 1.5.00032 (A267 3): Klasse in der Zeile, damit die Sim Kampfzeiten je Klasse und Level lernen kann (kampf_lernen.py)
+  ns.TestLog("GRIND", ("%s | Klasse %s | L%d | XP je Std %d | Kills je Std %d | killN %d | gemessen %s | Quelle %s | XP Meldungen %d, davon Kill erkannt %d | Muster %s%s"):format(
+    tostring(why), tostring(klasse or "?"), L, math.floor((xph or 0) + 0.5), ks > 0 and math.floor(3600 / ks + 0.5) or 0, s.killN or 0, gem and "ja" or "nein", quelle,
+    G.n, G.kill, killPattern and "da" or "fehlt", G.bsp and (" | ohne Kill zb: " .. G.bsp) or ""))
+end
+if C_Timer and C_Timer.NewTicker then
+  local gl = { t = nil, L = nil }
+  C_Timer.NewTicker(60, function()
+    if not db then return end
+    local L = ns.simLevel or UnitLevel("player")
+    local now = GetTime()
+    if not gl.t then gl.t, gl.L = now, L; ns.GrindLog("Start"); return end
+    if L ~= gl.L then gl.L, gl.t = L, now; ns.GrindLog("Level Up"); return end
+    if now - gl.t >= 1800 then gl.t = now; ns.GrindLog("30 Min") end
+  end)
+end
 local lastMsg, lastMsgTime = nil, 0
 
 local function OnExplored(name, xp)
@@ -1129,6 +1178,20 @@ local function OnExplored(name, xp)
       local x, y = pos:GetXY()
       db.learned[mapID] = db.learned[mapID] or {}
       db.learned[mapID][name] = { x, y }
+      -- 1.5.00041g (A371 6, R Review 7.2): Gebiet und Position jeder echten Entdeckung merken (Gebiets Nummer ueber den
+      -- Namen in FWW_ENTDECKEN), ins Test Log. Daraus werden die Entdecker Punkte mit der Zeit genau
+      do
+        local area
+        local function Nm(t) return (tostring(t or ""):lower():gsub("[%p%s]", "")) end
+        for _, e in ipairs((type(FWW_ENTDECKEN) == "table" and FWW_ENTDECKEN[mapID]) or {}) do
+          if Nm(e[4]) == Nm(name) or Nm(e[5]) == Nm(name) then area = e[1]; break end
+        end
+        if area then
+          db.learnedArea = db.learnedArea or {}
+          db.learnedArea[area] = { mapID, x, y, name }
+        end
+        if ns.TestLog then ns.TestLog("ENTDECKT", ("%s | Karte %d %.4f,%.4f | Gebiet %s | %d XP"):format(tostring(name), mapID, x, y, tostring(area or "?"), xp or 0)) end
+      end
       -- Forever Namen weichen ab: naechsten noch nicht gelernten Punkt nehmen
       local base = BaseRoute(mapID)
       if base then
@@ -1198,6 +1261,34 @@ cf:SetScript("OnEvent", function(_, ev)
     combatEnd = now
   end
 end)
+-- 1.5.00031 (A258 V1): Gegner Grenze (wie viele Level ein Kill Ziel ueber dir sein darf) je Klasse und lernend. Schalter
+-- ns.GEGNER.AN (Standard aus, erst Experiment). Start je Klasse, Krieger und Schurke bis Level 20 plus 1, danach plus 2.
+-- Gelernt wird ein Versatz je Charakter: Tod gegen ein Ziel ueber dir minus 1, OK_N Kaempfe gegen Ziele ueber dir ohne Tod
+-- und mit normaler Kampfdauer (hoechstens DAUER_F mal ein Kampf gegen gleich hohe) plus 1. Spanne MIN bis MAX
+ns.GEGNER = ns.GEGNER or { AN = false, START = { HUNTER = 3, WARLOCK = 3, WARRIOR = { 1, 2, 20 }, ROGUE = { 1, 2, 20 } }, STD = 2, MIN = 1, MAX = 3, OK_N = 10, DAUER_F = 1.5 }
+function ns.FoeUpOr(def)
+  local G = ns.GEGNER
+  if not (G and G.AN) then return def end
+  local _, cls = UnitClass("player")
+  if ns.simClass then cls = ns.simClass end
+  local L = ns.simLevel or UnitLevel("player") or 1
+  local st = G.START[cls or ""] or G.STD
+  if type(st) == "table" then st = (L < (st[3] or 20)) and st[1] or st[2] end
+  local d = (db and db.stats and db.stats.foeUpD) or 0
+  return math.max(G.MIN, math.min(G.MAX, st + d))
+end
+function ns.FoeUpLearn(up)
+  local G = ns.GEGNER
+  if not (G and G.AN and db and db.stats) then return end
+  local s = db.stats
+  local alt = ns.FoeUpOr(2)
+  if up then s.foeUpOk = (s.foeUpOk or 0) + 1; if s.foeUpOk < G.OK_N then return end end
+  s.foeUpOk = 0
+  s.foeUpD = math.max(-3, math.min(3, (s.foeUpD or 0) + (up and 1 or -1)))
+  local neu = ns.FoeUpOr(2)
+  if neu ~= alt and ns.TestLog then ns.TestLog("GEGNER_GRENZE", ("%s: plus %d statt plus %d (Versatz %d, Level %d)"):format(up and "10 Kaempfe ueber dir ohne Tod" or "Tod gegen Gegner ueber dir", neu, alt, s.foeUpD, UnitLevel("player") or 0)) end
+  if neu == alt then s.foeUpD = s.foeUpD - (up and 1 or -1) end
+end
 local function RecordFight(xp)
   if not (db and combatStart) then return end
   local now = GetTime()
@@ -1227,6 +1318,11 @@ local function RecordFight(xp)
   s.fights[key] = s.fights[key] or {}
   table.insert(s.fights[key], t)
   while #s.fights[key] > 20 do table.remove(s.fights[key], 1) end
+  -- 1.5.00031 (A258 V1): Kampf gegen ein Ziel ueber dir mit normaler Dauer zaehlt fuer die Gegner Grenze
+  if diff > 0 and ns.GEGNER and ns.GEGNER.AN then
+    local f0 = ns.KillBreakdown and ns.KillBreakdown(0)
+    if not f0 or t <= f0 * (ns.GEGNER.DAUER_F or 1.5) * (1 + 0.12 * diff) then ns.FoeUpLearn(true) end
+  end
 end
 
 local lastKill
@@ -1848,12 +1944,21 @@ local function DrawOpt(mapID, optArg)
           local e = fp and fp[#fp]
           if e and math.abs(e[1] - x) < 0.004 and math.abs(e[2] - y) < 0.004 then path = fp end
         end
-        path = path or (zoneView and st.map == mapID and legs < 10 and not st.travel and ns.WalkPath and ns.WalkPath(mapID, lastX, lastY, x, y))
+        -- 1.5.00041d (A365, S 02:20 Mulgore): bei Touren jede Strecke in der Zone ueber das Netz (vorher nur die ersten 9,
+        -- danach Luftlinie quer ueber Berge). Findet das Netz keinen Weg, keine Linie, nur Punkt und Nummer (Hinweis im Log)
+        local noWay = false
+        if not path and zoneView and st.map == mapID and not st.travel then
+          if opt.tour and ns.TourLegPath then
+            path, noWay = ns.TourLegPath(mapID, lastX, lastY, x, y)
+          elseif legs < 10 and ns.WalkPath then
+            path = ns.WalkPath(mapID, lastX, lastY, x, y)
+          end
+        end
         legs = legs + 1
         if path then
           local ax, ay = lastX, lastY
           for _, p in ipairs(path) do AddLine(ax, ay, p[1], p[2], col, 0.9, wd); ax, ay = p[1], p[2] end
-        else
+        elseif not noWay then
           AddLine(lastX, lastY, x, y, col, 0.9, wd)
         end
       end
@@ -2276,16 +2381,104 @@ local function SampleSpeed()
   if cur and cur > 0 and cur < 30 then
     ns.speed = cur
     -- Reittier Tempo merken (gemessen, wenn du draufsitzt)
-    if IsMounted and ns.Api.U(IsMounted) and cur > 8 then db.mountSpeed = math.max(db.mountSpeed or 0, cur) end
+    -- 1.5.00116 (S 01:49): Reit Tempo der letzten REIT.FENSTER_S (3 Std) merken, nicht mehr das hoechste je gemessene.
+    -- Karotte, Mithrilsporen und andere Boni sind so automatisch drin, ein kurzer Tempo Buff faellt ueber den Median raus
+    if IsMounted and ns.Api.U(IsMounted) and cur > 8 then ns.ReitProbe(cur) end
     if not (IsMounted and ns.Api.U(IsMounted)) and cur >= 6 and cur <= 8 then db.runSpeed = cur end
+    -- 1.5.00021 (A140): schneller zu Fuss ohne Reittier (Gepard, Geisterwolf, Reisegestalt): Klassen Tempo merken
+    if not (IsMounted and ns.Api.U(IsMounted)) and cur > 8 and cur <= 11 then db.formSpeed = math.max(db.formSpeed or 0, cur) end
   end
+end
+
+-- 1.5.00116 (S 01:49 bis 01:52): Reit Tempo und Aufsitzen pro Charakter gemessen (db.reitProben, db.aufsitzS, auch ueber
+-- Reload). Proben nur auf dem Reittier in Bewegung (nicht im Flug), alle REIT.FENSTER_S alt raus, hoechstens REIT.MAX.
+-- Tempo = Median der Proben im Fenster (ab REIT.MIN Proben), sonst Reiten Fertigkeit, sonst alter Hoechstwert.
+-- Aufsitzen: Zauber Start bis Reittier da (UNIT_SPELLCAST_START, dann IsMounted), Median der letzten 10, Standard 3 s
+ns.REIT = { FENSTER_S = 3 * 3600, MAX = 900, MIN = 4, AUFSITZ_S = 3 }
+function ns.ReitProbe(v)
+  if not db then return end
+  local P = db.reitProben
+  if type(P) ~= "table" then P = {}; db.reitProben = P end
+  local now = time and time() or 0
+  P[#P + 1] = { now, math.floor(v * 100 + 0.5) / 100 }
+  local alt = now - ns.REIT.FENSTER_S
+  local k = 0
+  for i = 1, #P do if P[i][1] >= alt then k = k + 1; P[k] = P[i] end end
+  for i = #P, k + 1, -1 do P[i] = nil end
+  while #P > ns.REIT.MAX do table.remove(P, 1) end
+  local m = ns.ReitTempo(true)
+  if m then db.mountSpeed = m end   -- Karte.lua fragt db.mountSpeed > 8 (hat ein Reittier)
+end
+-- nurProben: nur der Median aus den Proben (nil, wenn zu wenige)
+function ns.ReitTempo(nurProben)
+  local P = db and db.reitProben
+  local now = time and time() or 0
+  if type(P) == "table" then
+    local v = {}
+    for _, p in ipairs(P) do if type(p) == "table" and p[1] and p[1] >= now - ns.REIT.FENSTER_S then v[#v + 1] = p[2] end end
+    if #v >= ns.REIT.MIN then
+      table.sort(v)
+      local n = #v
+      return (n % 2 == 1) and v[(n + 1) / 2] or (v[n / 2] + v[n / 2 + 1]) / 2, n
+    end
+  end
+  if nurProben then return nil end
+  return nil
+end
+function ns.AufsitzS()
+  local A = db and db.aufsitzS
+  if type(A) == "table" and #A > 0 then
+    local v = {}
+    for _, x in ipairs(A) do v[#v + 1] = x end
+    table.sort(v)
+    return v[math.floor((#v + 1) / 2)]
+  end
+  return ns.REIT.AUFSITZ_S
+end
+do
+  local af, castAt = CreateFrame("Frame"), nil
+  ns.RegEv(af, "UNIT_SPELLCAST_START")
+  af:SetScript("OnEvent", function(_, _, unit)
+    if unit ~= "player" or not db then return end
+    if IsMounted and ns.Api.U(IsMounted) then return end
+    castAt = GetTime()
+    local t0 = castAt
+    -- Reittier da innerhalb von 6 s nach dem Zauber Start: das war Aufsitzen
+    local function Pruef(n)
+      if castAt ~= t0 then return end
+      if IsMounted and ns.Api.U(IsMounted) then
+        local s = GetTime() - t0
+        if s > 0.5 and s < 6 then
+          local A = type(db.aufsitzS) == "table" and db.aufsitzS or {}
+          A[#A + 1] = math.floor(s * 10 + 0.5) / 10
+          while #A > 10 do table.remove(A, 1) end
+          db.aufsitzS = A
+          if ns.TestLog then ns.TestLog("TEMPO", ("Aufsitzen %.1f s gemessen, Reit Tempo %s yd/s"):format(s, tostring(ns.ReitTempo(true) or "-"))) end
+        end
+        castAt = nil
+        return
+      end
+      if n < 24 then C_Timer.After(0.25, function() Pruef(n + 1) end) end
+    end
+    C_Timer.After(0.25, function() Pruef(1) end)
+  end)
 end
 
 -- Reiten Fertigkeit aus dem Fertigkeiten Fenster (75 = langsames, 150 = schnelles Reittier)
 local RIDING = { ["Reiten"] = true, ["Riding"] = true, ["Monte"] = true, ["Equitación"] = true, ["Cavalcare"] = true,
   ["Montaria"] = true, ["Верховая езда"] = true, ["탈것 타기"] = true, ["骑术"] = true, ["騎術"] = true }
+-- 1.5.00031 (A250 api_ok S 15:39): GetNumSkillLines fehlt im Forever Client, dann ueber die Reiten Zauber (Lehrling 75,
+-- Geselle 150, Experte 225, Meister 300). Muss im Spiel noch bestaetigt werden (IsPlayerSpell 33388 / 33391)
+local RIDING_SP = { { 34091, 300 }, { 34090, 225 }, { 33391, 150 }, { 33388, 75 } }
+local function RidingSpell()
+  for _, e in ipairs(RIDING_SP) do
+    if IsPlayerSpell then local ok, r = pcall(IsPlayerSpell, e[1]); if ok and r == true then return e[2] end end
+    if IsSpellKnown then local ok, r = pcall(IsSpellKnown, e[1]); if ok and r == true then return e[2] end end
+  end
+  return 0
+end
 local function RidingRank()
-  if not (GetNumSkillLines and GetSkillLineInfo) then return 0 end
+  if not (GetNumSkillLines and GetSkillLineInfo) then return RidingSpell() end
   for i = 1, GetNumSkillLines() do
     local name, header, _, rank = GetSkillLineInfo(i)
     -- Name der Fertigkeit in jeder Spielsprache (vorher nur Deutsch und Englisch: auf Franzoesisch kein Reittier Tempo)
@@ -2295,17 +2488,49 @@ local function RidingRank()
 end
 
 -- Tempo fuer die Planung: zu Fuss, oder mit Reittier sobald du eins hast
+-- 1.5.00021 (A140, S 02:03): Klassen Lauftempo vor dem Reittier. Gemessen (db.formSpeed) oder Tabelle je Klasse ab Level,
+-- mal Anteil ANTEIL (nicht immer an: Kampf, Abklingzeit, Wechsel). Schalter ns.KLASSEN_TEMPO = true (Standard aus bis Messung)
+ns.KT = { ANTEIL = 0.8, HUNTER = { 20, 1.25 }, SHAMAN = { 20, 1.30 }, DRUID = { 30, 1.35 }, MAGE = { 20, 1.10 }, ROGUE = { 10, 1.03 } }
+local function ClassRun(run)
+  if ns.KLASSEN_TEMPO ~= true then return run end
+  local _, cls = UnitClass("player")
+  if ns.simClass then cls = ns.simClass end
+  local L = ns.simLevel or UnitLevel("player") or 1
+  local e = cls and ns.KT[cls]
+  local fast
+  if db and db.formSpeed and db.formSpeed > run then fast = db.formSpeed
+  elseif e and L >= e[1] then fast = run * e[2] end
+  if not fast then return run end
+  return run + (fast - run) * ns.KT.ANTEIL
+end
+ns.ClassRun = ClassRun
 function ns.PlanSpeed()
-  local run = (db and db.runSpeed) or 7
+  local base = (db and db.runSpeed) or 7
+  local run = ClassRun(base)
   if db and db.noMountPlan then return run end
-  local mount = db and db.mountSpeed
+  -- 1.5.00116 (S 01:49): gemessenes Reit Tempo der letzten 3 Std zuerst, dann Reiten Fertigkeit, dann alter Hoechstwert
+  local mount = ns.ReitTempo and ns.ReitTempo(true)
   if not mount then
     local r = RidingRank()
-    if r >= 150 then mount = run * 2 elseif r >= 75 then mount = run * 1.6 end
+    if r >= 150 then mount = base * 2 elseif r >= 75 then mount = base * 1.6 end
   end
+  if not mount then mount = db and db.mountSpeed end
   -- Auf und Absteigen, Kaempfe unterwegs: nicht ganz das volle Tempo
   if mount and mount > run then return run + (mount - run) * 0.85 end
   return run
+end
+-- 1.5.00116 (S 01:49): Navi Tempo = Reisen ohne Kampf. Lauf, Reittier (gemessen oder Fertigkeit) und Aufsitzen in s getrennt
+function ns.NaviTempo()
+  local run = ClassRun((db and db.runSpeed) or 7)
+  if db and db.noMountPlan then return run, nil, 0 end
+  local mount = ns.ReitTempo and ns.ReitTempo(true)
+  if not mount then
+    local r = RidingRank()
+    if r >= 150 then mount = 14 elseif r >= 75 then mount = 11.2 end
+  end
+  if not mount then mount = db and db.mountSpeed end
+  if mount and mount > run then return run, mount, ns.AufsitzS() end
+  return run, nil, 0
 end
 
 local function LevelOf(total)
@@ -4110,6 +4335,7 @@ local CMD_EN = {
   points = "punkte", questfirst = "questzuerst", calc = "rechnung", nowarn = "warnweg", why = "warum", wpdel = "wegweg",
   paths = "wege", ways = "wege", flights = "fluege", ["flüge"] = "fluege", guided = "gefuehrt", ["geführt"] = "gefuehrt", free = "frei", unlocked = "frei",
   testmode = "testmodus", zonepath = "karte", terrain = "karte",
+  fixedroute = "festeroute", startroute = "festeroute", -- 1.5.00098
 }
 ns.CMD_EN = CMD_EN
 -- Test Befehle: gehen nur nach /klg testmodus (gilt bis zum Ausloggen) und stehen sonst nicht in der Liste.
@@ -4199,6 +4425,21 @@ local function Slash(msg)
   -- Meldungen vom Optimierer: letzte zeigen, oder laut stellen
   if cmd == "pause" then
     if ns.SetPaused then ns.SetPaused(not db.paused) end
+    return
+  end
+  -- 1.5.00098 (A497): feste Startroute an oder aus (Standard an)
+  if cmd == "festeroute" or cmd == "startroute" then
+    local a = (rest or ""):lower()
+    if a == "aus" or a == "off" then
+      db.festAus = true
+      if ns.ABSPIEL then ns.ABSPIEL = nil; if ns.AutoOpt then pcall(ns.AutoOpt, true) end end
+      Print(TR"Feste Startroute aus. Ab jetzt rechnet der Planer.")
+    elseif a == "an" or a == "on" then
+      db.festAus = nil
+      Print(TR"Feste Startroute an. Sie gilt beim naechsten Einloggen fuer Charaktere am Anfang ihres Startgebiets.")
+    else
+      Print(db.festAus and TR"Feste Startroute ist aus. Einschalten: /klg festeroute an" or TR"Feste Startroute ist an. Ausschalten: /klg festeroute aus")
+    end
     return
   end
   if cmd == "punkte" then
@@ -4486,7 +4727,7 @@ local SV_TABLES = { "opt", "plan60", "myWay", "planHist", "planPast", "bindInn",
   "coachSeen", "migrated", "minimap", "prof", "profPlan", "qdrop", "otherSaid", "hubVisited", "forbidden", "bookItems", "bookPick",
   "startBindNames", "questTwin", "optParked", "farmSess", "repGoal", "docks", "npcName", "hubQuests", "oldCVars", "shareFail", "skipQ",
   -- 20.3l (Na J1): vermutete Flugpunkte (pro Charakter, siehe CHAR_FIELDS)
-  "fpVermutet" }
+  "fpVermutet", "reitProben", "aufsitzS" }   -- 1.5.00116: Reit Tempo und Aufsitzen
 local function SaneSteps(steps)
   if type(steps) ~= "table" then return nil end
   local ok = {}
@@ -4709,12 +4950,12 @@ f:SetScript("OnEvent", function(_, event, ...)
     -- pro Charakter: Route, Fahrplan, Einrichtung, Ruhestein, Lehrer, Flugpunkte, Buecher ...
     -- (vorher fuer den ganzen Account: ein Level 60 Magier hatte die Route vom neuen Tauren)
     do
-      local CHAR_FIELDS = { "opt", "plan60", "setupDone", "firstStartDone", "trainedAt", "bindInn", "bindZone", "bindStart", "hearthUsedAt", "startPlan", "startAsked", "forceQ", "innHinted", "knownFP",
+      local CHAR_FIELDS = { "festFertig", "festI", "festKey", "opt", "plan60", "setupDone", "firstStartDone", "trainedAt", "bindInn", "bindZone", "bindStart", "hearthUsedAt", "startPlan", "startAsked", "forceQ", "innHinted", "berufTipp", "knownFP",
         "fpEcht", "offerNo", "questItemSeen", -- 1.3u, 1.3w (P106 Quest Items im Tooltip): Flugpunkte bestaetigt (P97) und "NPC bietet sie nicht an" (P101) auch pro Charakter
         "questBlocked", "planGrind", "booksDone", "booksTurned", "bookTierDone", "gearSkip", "gearPick", "logPick", "classSeen", "unlockSeen",
         "stepChanged", "trainerSkip", "svcSnooze", "optMode", "profSel", "profSess", "profLastOpt",
         -- auch pro Charakter: Zonen Fortschritt, Tempo (ein Twink ohne Reittier ist langsamer), Gold Modus
-        "progress", "done", "defer", "plan", "planText", "goldIdx", "goldMode", "goldTarget", "mountSpeed", "runSpeed",
+        "progress", "done", "defer", "plan", "planText", "goldIdx", "goldMode", "goldTarget", "mountSpeed", "runSpeed", "reitProben", "aufsitzS",
         -- Kampf Messwerte (Zeit pro Kill, XP pro Kill, Tode pro Zone): ein 60er soll die Schaetzung fuer einen Twink nicht verfaelschen
         "stats", "optParked",
         -- Weg zu 60: was dieser Charakter gemacht hat und seine Zeiten (vorher fuer den ganzen Account)
@@ -4733,7 +4974,9 @@ f:SetScript("OnEvent", function(_, event, ...)
         -- 20.1b (P13): grosses Fenster nach der Einrichtung einmal von selbst gezeigt
         "bigShownAuto",
         -- 20.2b (P15): Groesse vom grossen Fenster
-        "bigScale" }
+        "bigScale",
+        -- 1.5.00028 (A203, S 14:43): Questen beenden auf Max Level, pro Charakter
+        "questsOff", "questsOffIdx" }
       local k = CharKey()
       db.chars = db.chars or {}
       -- 1.4zzq+ (P217 Punkt 1, S Ja 03:19): Daten anderer Charaktere gepackt speichern (CBOR, Deflate, Base64 ueber
@@ -4901,6 +5144,9 @@ f:SetScript("OnEvent", function(_, event, ...)
       local _, xp
       -- nur echte Kills (mit Mob Namen), XP ohne Namen kommt von Quests, Entdecken usw.
       _, xp = MatchOrdered(m, killPattern, killOrder)
+      local G = ns.GRIND_MSG
+      G.n = G.n + 1
+      if tonumber(xp) then G.kill = G.kill + 1 elseif not G.bsp and m:find("%d") then G.bsp = m:sub(1, 80) end
       if tonumber(xp) then
         OnKillXP(tonumber(xp))
         if ns.BagKill then ns.BagKill() end
@@ -4944,6 +5190,39 @@ f:SetScript("OnEvent", function(_, event, ...)
 end)
 
 -- Pause: alles anhalten (Menue im Mini Fenster, Minimap Menue, /klg pause)
+-- 1.5.00028 (A203, S 14:43 "wenn ich 60 bin, Button im Menue beim Minifenster: Questen beenden, damit nichts mehr gerechnet
+-- wird"): ab Max Level. Aus: kein Quest Plan, kein Nachholen, keine automatische Leveling Rechnung, Leveling Route ohne
+-- Schritt (kein Quest Pfeil). Berufe, Farm Runden, Dungeons, Ruf, Touren bleiben. Zurueck mit "Questen wieder an"
+function ns.QuestsOff()
+  local db = ns.db
+  if not (db and db.questsOff) then return false end
+  local maxL = (GetMaxPlayerLevel and GetMaxPlayerLevel()) or 60
+  return (UnitLevel and UnitLevel("player") or 0) >= maxL
+end
+function ns.SetQuestsOff(on)
+  local db = ns.db
+  if not db then return end
+  local o = db.opt
+  local lvl = o and ns.ProfileOf and ns.ProfileOf(o) == "level"
+  if on then
+    db.questsOff = true
+    ns.restChunkN = 999
+    if lvl and o.steps then db.questsOffIdx = o.idx or 1; o.idx = #o.steps + 1 end
+    if ns.TestLog then ns.TestLog("QUESTS", "Questen beendet (Max Level): keine Quest Rechnung mehr, Berufe und Touren gehen weiter") end
+    ns.Print(TR"Questen beendet: auf diesem Charakter wird keine Quest Route mehr gerechnet. Berufe, Farmen, Dungeons und Ruf gehen weiter. Zurück mit Questen wieder an im Mini Fenster Menü.")
+  else
+    db.questsOff = nil
+    ns.restChunkN = 0
+    -- 1.5.00029 (Review D1.3): Index nicht zurueck setzen (die Route kann inzwischen eine andere sein), die Route rechnet neu
+    db.questsOffIdx = nil
+    if ns.TestLog then ns.TestLog("QUESTS", "Questen wieder an") end
+    ns.Print(TR"Questen wieder an: die Quest Route rechnet wieder.")
+    if ns.AutoOpt then C_Timer.After(0.5, function() ns.AutoOpt("hand") end) end
+  end
+  if ns.Draw then ns.Draw() end
+  if ns.MiniRouteRefresh then ns.MiniRouteRefresh() end
+  if ns.RefreshHud then pcall(ns.RefreshHud) end
+end
 function ns.SetPaused(on)
   local db = ns.db
   if not db then return end

@@ -10,7 +10,8 @@ local TR = ns.TR
 -- stehen nur noch Abfahrt und Fahrt (Zeppelin, Schiff, Tiefenbahn).
 -- Abfahrt nur, wenn sie in den naechsten 3 Schritten kommt und du in hoechstens 15 Min dort bist (Navi.lua ns.DepartBar).
 -- Puffer = Abfahrt minus deine Ankunft. Zwischen minus und plus RB.KNAPP_S oder darunter: Balken rot.
-ns.RB = { W = 170, H = 14, GAP = 3, KNAPP_S = 30, TICK_S = 0.5, NAME_MAX = 22, NAME_PUF = 16, STEG_YD = 600 }
+ns.RB = { W = 170, W_MAX = 250, H = 14, GAP = 3, KNAPP_S = 30, TICK_S = 0.5, NAME_MAX = 26, NAME_PUF = 16, STEG_YD = 600, IDLE_S = 2 }
+-- 1.5.00002 (Log 232632: ReiseBalken teuerster Takt, 600 Aufrufe je Min): ohne Balken nur alle IDLE_S Sekunden pruefen
 -- 1.5a (M66, S 17:46): Abfahrten am Steg oder Turm schon ab 600 yd (vorher 200), auch in der Pause. Nur hier einstellen
 local RB = ns.RB
 ns.ReiseBalkenOn = true
@@ -23,6 +24,22 @@ local totals = {}      -- Abfahrt: erste Wartezeit je Fahrt (Fortschritt des Bal
 local lastLog
 local onKeys = {}      -- 1.4f (Pr M2): welche Balken gerade an sind, fuer die Log Zeile "Balken an"
 local rideOn, rideAt   -- 1.4zf (M28): Fahrt Abschnitt und Einsteige Zeit
+-- 1.5.00114 (A536 nebenbei, S Log 03.12. 22:39: Zeppelin Balken in OG flackert beim Laufen an und aus): Steg Balken mit
+-- Hysterese. An ab STEG_YD, aus erst ab STEG_YD mal STEG_AUS_F. Liefert die Abfahrt kurz keine Zahl (Zeppelin am Turm, Daten
+-- Luecke), bleibt der letzte Wert STEG_HALTE_S lang stehen (heruntergezaehlt)
+RB.STEG_AUS_F, RB.STEG_HALTE_S = 1.25, 10
+-- 1.5.00124 (S Log 04.12. 20:23, neuer Troll im Tal der Pruefungen: "Schiff nach Beutebucht" stand im Mini Fenster, der Steg
+-- in Ratschet liegt in Luftlinie knapp 600 yd weg, aber in einer anderen Zone): Steg nur in der eigenen Zone, aus der Hauptstadt
+-- fuer die Zone darum (Orgrimmar zum Turm in Durotar, Unterstadt nach Tirisfal) oder ohne Zone (Kontinent Karte, oben am Turm)
+local KONT_KARTE = { [1414] = true, [1415] = true, [947] = true }
+local function StegZoneOk(pm, em)
+  if not (pm and em) or pm == em or KONT_KARTE[pm] then return true end
+  local cp = ns.cityParent
+  if cp and (cp[pm] == em or cp[em] == pm) then return true end
+  return false
+end
+RB.StegZoneOk = StegZoneOk
+local stegAn = {}       -- key -> { t = GetTime() zuletzt gezeigt, w = Wartezeit damals }
 
 local function Clock(s) return ns.Clock and ns.Clock(s) or tostring(math.floor(s or 0)) end
 -- 1.4zh (M32, S 13:38: Text zu lang, endet mit "-0..."): im Balken nur m:ss (ohne "Min"), ab 1 Std h:mm
@@ -90,13 +107,14 @@ local function Lines()
     local name = place and Short(place, RB.NAME_MAX)
     if left then
       out[#out + 1] = { key = "flug", val = total - left, max = total, col = { 0.4, 0.8, 1 },
-        text = name and (TR"Flug nach %s  %s"):format(name, MS(left)) or (TR"Flug  noch %s"):format(MS(left)),
+        -- 1.5.00123 (A554 3): ohne "nach", damit lange Orte (Marschen von Dustwallow) ganz reinpassen
+        text = name and (TR"Flug %s  %s"):format(name, MS(left)) or (TR"Flug  noch %s"):format(MS(left)),
         tip = { TR"Flug", (TR"Noch %s von %s"):format(Clock(left), Clock(total)),
           src == "geteilt" and TR"Flugzeit von anderen Spielern geteilt" or TR"Flugzeit selbst gemessen",
           place and fm and fm.name and fm.name ~= place and (TR"Ankunft: %s, bei %s"):format(place, fm.name) or nil } }
     else
       out[#out + 1] = { key = "flug", val = 0, max = 1, col = { 0.4, 0.8, 1 },
-        text = name and (TR"Flug nach %s"):format(name) or TR"Im Flug",
+        text = name and (TR"Flug %s"):format(name) or TR"Im Flug",
         tip = { TR"Flug", TR"Die Flugzeit für diese Strecke ist noch nicht bekannt. Nach der Landung ist sie gemessen." } }
     end
   end
@@ -163,14 +181,20 @@ local function Lines()
         if not l.faction or l.faction == fac then
           for _, sd in ipairs({ "a", "b" }) do
             local e, o = l[sd], l[sd == "a" and "b" or "a"]
-            if e and e[2] and o then
+            if e and e[2] and o and StegZoneOk(pm, e[1]) then
               local dist = ns.WorldDist({ pm, px, py }, { e[1], e[2], e[3] })
               local key = tostring(l.id) .. sd
-              if dist and dist < RB.STEG_YD and not seen[key] then
+              local alt = stegAn[key]
+              local now = GetTime()
+              if alt and now - alt.t > RB.STEG_HALTE_S then stegAn[key] = nil; alt = nil end
+              local grenze = alt and RB.STEG_YD * RB.STEG_AUS_F or RB.STEG_YD
+              if dist and dist < grenze and not seen[key] then
                 seen[key] = true
                 local keep = ns.lastNautRaw
                 local ok, w = pcall(ns.TravelDeparts, l.id, sd, l.idx)
                 ns.lastNautRaw = keep
+                if ok and type(w) == "number" then stegAn[key] = { t = now, w = w }
+                elseif alt and alt.w - (now - alt.t) > 0 then ok, w = true, alt.w - (now - alt.t) end
                 local dest = tostring(o[4] or "?")
                 if ok and type(w) == "number" and not (routeDest and routeDest:find(dest, 1, true)) then
                   -- 1.5a (M67, S 18:15): auch hier ein Balken, der sich bis zur Abfahrt fuellt (wie die Abfahrt der Route, grau)
@@ -240,9 +264,16 @@ local function FlightBar(fl)
   b:SetValue(math.max(0, math.min(fl.max, fl.val)))
   b:SetStatusBarColor(fl.col[1], fl.col[2], fl.col[3], 0.9)
   b.txt:SetText(fl.text)
+  -- 1.5.00123 (A554 3, S 18:14: "Flug nach Marschen von Dustwallo.." passt nicht): Balken so breit wie der Text, hoechstens W_MAX
+  local fw = RB.W
+  if b.txt.GetUnboundedStringWidth or b.txt.GetStringWidth then
+    local okW, sw = pcall(function() return (b.txt.GetUnboundedStringWidth and b.txt:GetUnboundedStringWidth()) or b.txt:GetStringWidth() end)
+    if okW and type(sw) == "number" and sw + 12 > fw then fw = math.min(RB.W_MAX or RB.W, math.floor(sw + 12)) end
+  end
+  b:SetWidth(fw)
   b.tip = fl.tip
   b:Show()
-  fbox:SetSize(RB.W, RB.H)
+  fbox:SetSize(fw, RB.H)
   fbox:ClearAllPoints()
   local a = _G.TaurenRouteArrow
   local at
@@ -306,6 +337,7 @@ local function Update()
     b:Show()
   end
   for i = n + 1, #bars do bars[i]:Hide() end
+  RB.leer = (n == 0 and not fl) or nil
   local h = n > 0 and (n * RB.H + (n - 1) * RB.GAP) or 0
   local newHud = (w == "hud" and n > 0) and (h + 4) or 0
   if newHud ~= hudH then hudH = newHud; if ns.RefreshHud then pcall(ns.RefreshHud) end end
@@ -336,5 +368,11 @@ ev:SetScript("OnEvent", function()
   -- 1.4zj (M35, S 14:43: Balken beim Pausieren eingefroren): laeuft auch in der Pause (der Ticker stand dort still)
   -- 1.5a (M65, S 17:44: in der Pause nur alle 5 s): keep = true, sonst drosselt der Ruhe Modus (ns.Idle, ns.LowPower) den
   -- Takt. Der Balken ist klein und zaehlt immer jede Sekunde weiter, der Rest vom Ruhe Modus bleibt
-  C_Timer.After(2, function() ns.Ticker(RB.TICK_S, function() local ok, err = pcall(Update); if not ok and ns.TestLog then ns.TestLog("REISE", "Fehler " .. tostring(err)) end end, true, true) end)
+  local lastRun = 0
+  C_Timer.After(2, function() ns.Ticker(RB.TICK_S, function()
+    local now = GetTime()
+    if RB.leer and now - lastRun < RB.IDLE_S then return end
+    lastRun = now
+    local ok, err = pcall(Update); if not ok and ns.TestLog then ns.TestLog("REISE", "Fehler " .. tostring(err)) end
+  end, true, true) end)
 end)

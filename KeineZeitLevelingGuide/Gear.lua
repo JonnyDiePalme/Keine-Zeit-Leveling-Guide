@@ -129,7 +129,7 @@ function ns.GearScan(done)
     for qid, e in pairs(byQuest) do
       local items, best, bestPct = {}, nil, nil
       for _, id in ipairs(e.items) do
-        local name, link = ns.Api.GetItemInfo(id)
+        local name, link, _, ilvl = ns.Api.GetItemInfo(id)
         if not link then
           missing = missing + 1
         else
@@ -140,7 +140,8 @@ function ns.GearScan(done)
             local sc = ns.ItemScore and ns.ItemScore(link)
             local base = sc and (sc - gain) or 0
             local pct = (base and base > 1) and (gain / base * 100) or nil
-            table.insert(items, { id = id, link = link, gain = gain, loc = loc, slot = slot, pct = pct, empty = empty })
+            -- 1.5.00024 (A168): ilvl dazu, damit die Sim die Waffe nach dem Abgeben kennt
+            table.insert(items, { id = id, link = link, gain = gain, loc = loc, slot = slot, pct = pct, empty = empty, ilvl = tonumber(ilvl) })
             if not best or gain > best then best = gain; bestPct = pct end
           end
         end

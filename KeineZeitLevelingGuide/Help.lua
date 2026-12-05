@@ -19,8 +19,22 @@ local CATS = {}
 local function Cat(key, title, lines) CATS[#CATS + 1] = { key = key, title = title, lines = lines } end
 
 -- 1.1 (K: Versionsverlauf im Spiel nur Kernpunkte, nie Details)
-Cat("neu", TR"Neu in 1.5", function()
+Cat("neu", TR"Neu in 1.6", function()
   return {
+    -- 1.6 (B 05.12., S Ja 13:10 Release auf 1.5.00130): Kernpunkte, kurz
+    H .. TR"Neu in Version 1.6|r",
+    TR"- Feste Startrouten für mehrere Klassen und Startgebiete, abschaltbar",
+    TR"- Quests, die über ein Item starten, kommen mit in die Route",
+    TR"- Zonen Wechsel nur noch über echte Übergänge",
+    TR"- Flugpunkte gleich nach dem Login bekannt, Flugzeiten aus den Spieldaten",
+    TR"- Reise Balken kürzer, Abfahrten nur aus deiner Zone und Hauptstadt",
+    TR"- Questlog voll: Fenster mit den Quests, die sich nicht lohnen",
+    TR"- Warnung vor starken Gegnern auch beim Item Drop",
+    TR"- Quests direkt am Weg werden gleich mitgenommen",
+    TR"- Dungeon Seite mit allen Quests und Stand der Questreihe",
+    TR"- Startgebiet wird erst fertig gemacht, Route steht schneller nach dem Login",
+    TR"- Beruf Tipp, Thorium Arten für Bergbau, Hinweis Ruhebonus",
+    "",
     -- 1.5 (K 20:44, S Ja 20:41): Kernpunkte, kurz
     H .. TR"Neu in Version 1.5|r",
     TR"- Navi findet mehr Wege über Zonen Grenzen, weniger Luftlinie",
